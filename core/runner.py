@@ -66,7 +66,7 @@ def _confirmed(candidates, before, wallets):
     # Trust a verified first observation even if the market has already rebounded.
     for i, (sample, values, observed) in enumerate(candidates):
         peers = [row[1] for row in candidates[i + 1 :] if row[1].keys() == values.keys()]
-        if before.keys() != values.keys() and not peers:
+        if (before is None or before.keys() != values.keys()) and not peers:
             continue
         if sample.corroborated(wallets) or any(
             all(isclose(v, other[k], rel_tol=0.05, abs_tol=0.01) for k, v in values.items())
@@ -77,7 +77,7 @@ def _confirmed(candidates, before, wallets):
 
 
 def _capture(client, accounts, end, history, probe):
-    before, wallets = history.baseline(end)
+    before, wallets = history.baseline(accounts, end)
     readings, candidates = [], []
     transfers = first = None
     for attempt in range(3):

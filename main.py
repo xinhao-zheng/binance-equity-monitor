@@ -36,9 +36,8 @@ def main():
 
     slot = datetime.now(LOCAL).replace(second=0, microsecond=0)
     if mode == "check":
-        if webhook:
-            validate_webhook(webhook)
-        print("webhook=" + ("format-ok" if webhook else "missing"))
+        validate_webhook(webhook)
+        print("webhook=format-ok")
         return check(client, settings, slot)
     execute(client, settings, slot)
 

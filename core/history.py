@@ -51,13 +51,20 @@ class History:
     def close(self):
         self.db.close()
 
-    def baseline(self, end):
+    def baseline(self, aliases, end):
         row = self.db.execute(
-            """SELECT amounts, wallets FROM snapshots LEFT JOIN snapshot_details USING (roster, slot)
+            """SELECT roster, amounts, wallets FROM snapshots LEFT JOIN snapshot_details USING (roster, slot)
                WHERE slot < ? ORDER BY slot DESC, snapshots.rowid DESC LIMIT 1""",
             (end,),
         ).fetchone()
-        return (json.loads(row[0]), json.loads(row[1] or "{}")) if row else ({}, {})
+        if not row:
+            return {}, {}
+        amounts = json.loads(row[1])
+        # Keep prior wallet checks when adding accounts, never across alias reassignments.
+        prior = {name: aliases.get(name, name) for name in amounts}
+        if row[0] != _roster(prior, amounts):
+            return None, {}
+        return amounts, json.loads(row[2] or "{}")
 
     def review(self, slot, readings):
         with self.db:

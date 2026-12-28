@@ -90,7 +90,7 @@ class Sample:
 
 
 def needs_review(before, wallets, balances, sample, transfers):
-    if sample.inconsistent or (before and before.keys() != balances.keys()):
+    if before is None or sample.inconsistent or (before and before.keys() != balances.keys()):
         return True
     if not before:
         return False
