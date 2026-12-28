@@ -37,10 +37,17 @@ class Sample:
 
     @property
     def unified(self):
-        enabled = self.master.get("isPortfolioMarginRetailEnabled", False)
+        enabled = self.master.get("isPortfolioMarginRetailEnabled")
         if not isinstance(enabled, bool):
             raise RuntimeError("母账户保证金模式无效")
         return enabled
+
+    def mode_changed(self, old):
+        previous = old.get(MASTER)
+        current = self.wallet_values.get(MASTER)
+        if previous is None or current is None:
+            return False
+        return ("portfolio" in previous) != ("portfolio" in current)
 
     def wallets(self, accounts):
         status = self.status
@@ -110,6 +117,8 @@ def needs_review(before, wallets, balances, sample, transfers):
         return True
     if not before:
         return False
+    if sample.mode_changed(wallets):
+        return True
     for alias, parts in wallets.items():
         current = sample.wallet_values.get(alias, {})
         if any(value and not current.get(name) for name, value in parts.items()):
@@ -258,7 +267,8 @@ def _collect(sample, accounts):
     sample.verified.clear()
     sample.missing.clear()
     spot = _spot(sample)
-    if not accounts and spot.keys() != sample.status.keys():
+    # Master flows depend on all sub-accounts, even when reporting a subset.
+    if spot.keys() != sample.status.keys():
         raise RuntimeError("子账户列表与现货汇总不一致")
     # Read the master's own spot wallet once, separately from sub-account totals.
     rows = sample.get("/sapi/v1/asset/wallet/balance", {"quoteAsset": "USDT"}, signed=True)

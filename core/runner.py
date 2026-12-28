@@ -65,10 +65,15 @@ def _transfers(sample, history, accounts, balances, end, observed, probe):
 def _confirmed(candidates, before, wallets):
     # Trust a verified first observation even if the market has already rebounded.
     for i, (sample, values, observed) in enumerate(candidates):
-        peers = [row[1] for row in candidates[i + 1 :] if row[1].keys() == values.keys()]
+        peers = [
+            other
+            for peer, other, _ in candidates[i + 1 :]
+            if other.keys() == values.keys()
+            and peer.wallet_values.get(MASTER, {}).keys() == sample.wallet_values.get(MASTER, {}).keys()
+        ]
         if (before is None or before.keys() != values.keys()) and not peers:
             continue
-        if sample.corroborated(wallets) or any(
+        if (not sample.mode_changed(wallets) and sample.corroborated(wallets)) or any(
             all(isclose(v, other[k], rel_tol=0.05, abs_tol=0.01) for k, v in values.items())
             for other in peers
         ):
@@ -112,12 +117,15 @@ def _capture(client, accounts, end, history, probe):
 
         if not early:
             sample.verify_spot(accounts)
+        # A mode switch replaces only the master's margin and derivatives wallets.
+        switched = sample.mode_changed(wallets)
         missing = any(
             value
             and (name not in sample.wallet_values.get(alias, {}) or (alias, name) in sample.missing)
             for alias, parts in wallets.items()
             if alias in balances
             for name, value in parts.items()
+            if not (switched and alias == MASTER and name in {"margin", "usdm", "coinm", "portfolio"})
         )
         valid = not missing and not sample.inconsistent
         readings.append(
