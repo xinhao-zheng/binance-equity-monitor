@@ -13,16 +13,34 @@ HOSTS = {
     "spot": "https://api.binance.com",
     "fapi": "https://fapi.binance.com",
     "dapi": "https://dapi.binance.com",
+    "papi": "https://papi.binance.com",
 }
-READS = {
-    "/sapi/v1/sub-account/status",
-    "/sapi/v1/sub-account/spotSummary",
-    "/sapi/v1/sub-account/margin/account",
-    "/sapi/v2/sub-account/futures/account",
-    "/sapi/v4/sub-account/assets",
-    "/sapi/v2/sub-account/futures/positionRisk",
-    "/sapi/v1/sub-account/universalTransfer",
-    "/sapi/v1/sub-account/sub/transfer/history",
+SIGNED = {
+    "spot": {
+        "/api/v3/account",
+        "/sapi/v1/account/info",
+        "/sapi/v1/asset/wallet/balance",
+        "/sapi/v1/margin/account",
+        "/sapi/v1/capital/deposit/hisrec",
+        "/sapi/v1/capital/deposit/subHisrec",
+        "/sapi/v1/capital/withdraw/history",
+        "/sapi/v1/sub-account/status",
+        "/sapi/v1/sub-account/spotSummary",
+        "/sapi/v1/sub-account/margin/account",
+        "/sapi/v2/sub-account/futures/account",
+        "/sapi/v4/sub-account/assets",
+        "/sapi/v2/sub-account/futures/positionRisk",
+        "/sapi/v1/sub-account/universalTransfer",
+        "/sapi/v1/sub-account/sub/transfer/history",
+    },
+    "fapi": {"/fapi/v3/account", "/fapi/v3/positionRisk"},
+    "dapi": {"/dapi/v1/account", "/dapi/v1/positionRisk"},
+    "papi": {
+        "/papi/v1/account",
+        "/papi/v1/balance",
+        "/papi/v1/um/positionRisk",
+        "/papi/v1/cm/positionRisk",
+    },
 }
 
 
@@ -53,7 +71,7 @@ class Binance:
         self._offset = stamp - (before + time.time() * 1000) / 2
 
     def get(self, path, params=None, *, signed=False, base="spot"):
-        if signed and (base != "spot" or path not in READS or not self._key or not self._secret):
+        if signed and (path not in SIGNED.get(base, ()) or not self._key or not self._secret):
             raise RuntimeError("账户查询未配置或不在只读列表内")
         if not path.startswith("/") or path.startswith("//"):
             raise ValueError("币安接口路径无效")

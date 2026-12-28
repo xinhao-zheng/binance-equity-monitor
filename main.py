@@ -1,4 +1,4 @@
-"""Binance portfolio reports · 币安子账户权益报告。"""
+"""Binance portfolio reports · 币安母子账户权益报告。"""
 
 import argparse
 import logging

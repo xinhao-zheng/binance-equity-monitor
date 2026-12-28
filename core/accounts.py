@@ -1,9 +1,11 @@
-"""Sub-account valuation in USDT · 子账户权益估值。"""
+"""Account equity in USDT · 母子账户权益估值。"""
 
 from decimal import Decimal, DecimalException
 from functools import cached_property
 from hashlib import sha256
 from math import fsum, isclose, isfinite
+
+from . import MASTER
 
 DATA_ERRORS = (KeyError, TypeError, ValueError, AttributeError, DecimalException, OverflowError)
 
@@ -29,15 +31,25 @@ class Sample:
     def status(self):
         return _status(self)
 
+    @cached_property
+    def master(self):
+        return self.get("/sapi/v1/account/info", signed=True)
+
+    @property
+    def unified(self):
+        enabled = self.master.get("isPortfolioMarginRetailEnabled", False)
+        if not isinstance(enabled, bool):
+            raise RuntimeError("母账户保证金模式无效")
+        return enabled
+
     def wallets(self, accounts):
         status = self.status
-        for alias, email in selected_accounts(self, accounts).items():
-            if email not in status:
-                raise RuntimeError("所选子账户缺少钱包状态")
-            margin = status[email]["isMarginEnabled"]
-            futures = status[email]["isFutureEnabled"]
+        for alias, email in {MASTER: None, **selected_accounts(self, accounts)}.items():
+            info = self.master if email is None else status[email]
+            margin = info["isMarginEnabled"]
+            futures = info["isFutureEnabled"]
             if not isinstance(margin, bool) or not isinstance(futures, bool):
-                raise RuntimeError("子账户钱包状态无效")
+                raise RuntimeError("账户钱包状态无效")
             yield alias, email, margin, futures
 
     def price(self, asset):
@@ -51,22 +63,26 @@ class Sample:
         return rate
 
     def margin(self, email):
+        if email is None:
+            return self.get("/sapi/v1/margin/account", signed=True)
         wallet = self.get("/sapi/v1/sub-account/margin/account", {"email": email}, signed=True)
         if _email(wallet) != email:
             raise RuntimeError("杠杆账户标识不一致")
         return wallet
 
+    def balances(self, email):
+        if email is None:
+            return self.get("/api/v3/account", {"omitZeroBalances": "true"}, signed=True)["balances"]
+        return self.get("/sapi/v4/sub-account/assets", {"email": email}, signed=True)["balances"]
+
     def verify_spot(self, accounts):
         """Use the separate balance breakdown only during a review."""
         if not self.wallet_values:
             return
-        for alias, email in selected_accounts(self, accounts).items():
+        for alias, email, _, _ in self.wallets(accounts):
             try:
-                rows = self.get("/sapi/v4/sub-account/assets", {"email": email}, signed=True)[
-                    "balances"
-                ]
                 total = Decimal(0)
-                for row in rows:
+                for row in self.balances(email):
                     units = sum(
                         parse_amount(row.get(k, 0)) for k in ("free", "locked", "freeze", "withdrawing")
                     )
@@ -161,12 +177,16 @@ def _futures(sample, email, alias):
         (1, "futureAccountResp", "usdm", "USDT", "totalMarginBalance"),
         (2, "deliveryAccountResp", "coinm", "BTC", "totalMarginBalanceOfBTC"),
     ):
-        data = sample.get(
-            "/sapi/v2/sub-account/futures/account",
-            {"email": email, "futuresType": kind},
-            signed=True,
-        )[key]
-        if _email(data) != email or not isinstance(data["assets"], list):
+        if email is None:
+            base, path = ("fapi", "/fapi/v3/account") if kind == 1 else ("dapi", "/dapi/v1/account")
+            data = sample.get(path, base=base, signed=True)
+        else:
+            data = sample.get(
+                "/sapi/v2/sub-account/futures/account",
+                {"email": email, "futuresType": kind},
+                signed=True,
+            )[key]
+        if not isinstance(data["assets"], list) or (email is not None and _email(data) != email):
             raise RuntimeError("合约账户返回不完整")
         seen = set()
         funded = set()
@@ -201,13 +221,14 @@ def _futures(sample, email, alias):
 
 def _status(client):
     status = {}
-    for row in client.get("/sapi/v1/sub-account/status", signed=True):
+    rows = client.get("/sapi/v1/sub-account/status", signed=True)
+    if not isinstance(rows, list):
+        raise RuntimeError("子账户列表不完整")
+    for row in rows:
         email = _email(row)
         if email in status:
             raise RuntimeError("子账户列表重复")
         status[email] = row
-    if not status:
-        raise RuntimeError("未发现子账户，请确认母账户只读权限")
     return status
 
 
@@ -222,7 +243,7 @@ def selected_accounts(client, accounts: dict[str, str]) -> dict[str, str]:
     roster = {alias: email.strip().lower() for alias, email in accounts.items()}
     if any("@" not in email for email in roster.values()):
         raise RuntimeError("子账户邮箱无效")
-    if any(not name.strip() or "@" in name for name in roster):
+    if any(not name.strip() or "@" in name or name.casefold() == MASTER.casefold() for name in roster):
         raise RuntimeError("请使用非邮箱别名")
     if len(set(roster.values())) != len(roster):
         raise RuntimeError("子账户邮箱重复")
@@ -239,25 +260,32 @@ def _collect(sample, accounts):
     spot = _spot(sample)
     if not accounts and spot.keys() != sample.status.keys():
         raise RuntimeError("子账户列表与现货汇总不一致")
+    # Read the master's own spot wallet once, separately from sub-account totals.
+    rows = sample.get("/sapi/v1/asset/wallet/balance", {"quoteAsset": "USDT"}, signed=True)
+    (master_spot,) = [parse_amount(row["balance"]) for row in rows if row["walletName"] == "Spot"]
     for alias, email, margin, futures in sample.wallets(accounts):
-        if email not in spot:
-            raise RuntimeError("所选子账户缺少现货汇总")
-        btc_price = sample.price("BTC")
-        values = {"spot": spot[email] * btc_price}
-        if margin:
-            values["margin"] = parse_amount(sample.margin(email)["totalNetAssetOfBtc"]) * btc_price
-        if futures:
-            values.update(_futures(sample, email, alias))
+        values = {"spot": master_spot if email is None else spot[email] * sample.price("BTC")}
+        if email is None and sample.unified:
+            # Portfolio Margin reports combined cross-margin and derivatives equity in USD.
+            values["portfolio"] = parse_amount(
+                sample.get("/papi/v1/account", base="papi", signed=True)["actualEquity"]
+            )
+        else:
+            if margin:
+                net = sample.margin(email)["totalNetAssetOfBtc"]
+                values["margin"] = parse_amount(net) * sample.price("BTC")
+            if futures:
+                values.update(_futures(sample, email, alias))
         equities[alias] = float(sum(values.values()))
         wallet_values[alias] = {name: float(value) for name, value in values.items()}
         if not isfinite(equities[alias]) or not all(map(isfinite, wallet_values[alias].values())):
-            raise RuntimeError("子账户权益超出有效范围")
+            raise RuntimeError("账户权益超出有效范围")
     sample.wallet_values = wallet_values
     return equities
 
 
 def fetch_equities(client, accounts: dict[str, str]) -> dict[str, float]:
-    """Exclude master funds. A missing wallet invalidates the whole observation."""
+    """A missing account or wallet invalidates the whole observation."""
     try:
         return _collect(client if isinstance(client, Sample) else Sample(client), accounts)
     except DATA_ERRORS:

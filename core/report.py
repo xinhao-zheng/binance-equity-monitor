@@ -203,7 +203,7 @@ class Report:
         if len("\n".join(details).encode()) <= 1200:
             rows.extend(details)
         else:
-            rows.append(f"{len(details)} 个子账户，明细见图。")
+            rows.append(f"{len(details)} 个账户，明细见图。")
         if self.changed:
             rows.append("账户组已变更，组合净值从本期起算。")
         elif len(total) == 1:
@@ -220,8 +220,8 @@ class Report:
         boundary = self.flow_boundary
         if boundary > self.start:
             since = datetime.fromtimestamp(boundary / 1000, LOCAL)
-            rows.append(f"划转待核，净值暂从 {since:%m-%d %H:%M} 起算。")
-        rows.append("权益变化含出入金。组合净值仅调整已识别划转。")
+            rows.append(f"充提或划转待核，净值暂从 {since:%m-%d %H:%M} 起算。")
+        rows.append("权益变化含出入金。净值仅调整已识别的资金流。")
         if self.warnings:
             rows.append("行情缺失  " + "、".join(self.warnings)[:76])
         return "\n".join(rows)

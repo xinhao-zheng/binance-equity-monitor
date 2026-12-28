@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import LOCAL
+from . import LOCAL, MASTER
 from .markets import validate_markets
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,6 +73,8 @@ def load(root=ROOT):
         raise ValueError("leverage_limit 须为正数")
     if not all(isinstance(t, dict) for t in (accounts, markets, secrets)) or not markets:
         raise ValueError("请核对账户、行情及凭据配置")
+    if any(name.strip().casefold() == MASTER.casefold() for name in (*accounts, *markets)):
+        raise ValueError("Master 为母账户保留名称")
     for label in [*accounts, *markets]:
         if not label.strip() or not label.isprintable() or "@" in label or len(label) > 16:
             raise ValueError("请使用 1 至 16 字的非邮箱别名")

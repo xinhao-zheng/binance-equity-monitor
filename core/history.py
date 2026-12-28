@@ -6,11 +6,13 @@ from hashlib import sha256
 from itertools import pairwise
 from math import fsum, isfinite
 
-from . import HOUR
+from . import HOUR, MASTER
 
 
 def _roster(aliases, amounts):
     # Reassigning an alias starts a new history.
+    if aliases and MASTER in amounts and MASTER not in aliases:
+        aliases = {MASTER: MASTER, **aliases}
     if aliases and aliases.keys() != amounts.keys():
         raise ValueError("快照账户不一致")
     roster = aliases or {label: label for label in amounts}

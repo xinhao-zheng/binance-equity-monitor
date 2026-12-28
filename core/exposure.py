@@ -54,14 +54,25 @@ def _inverse(client, symbol):
     raise RuntimeError("币本位合约面值未知")
 
 
-def _contracts(client, email):
-    for kind, prefix in ((1, "future"), (2, "delivery")):
+def _risks(client, email, kind):
+    if email is not None:
         payload = client.get(
             "/sapi/v2/sub-account/futures/positionRisk",
             {"email": email, "futuresType": kind},
             signed=True,
         )
-        rows = payload.get(prefix + "PositionRiskVos", payload.get(prefix + "PositionRiskVOS"))
+        prefix = "future" if kind == 1 else "delivery"
+        return payload.get(prefix + "PositionRiskVos", payload.get(prefix + "PositionRiskVOS"))
+    if client.unified:
+        market = "um" if kind == 1 else "cm"
+        return client.get(f"/papi/v1/{market}/positionRisk", base="papi", signed=True)
+    base, path = ("fapi", "/fapi/v3/positionRisk") if kind == 1 else ("dapi", "/dapi/v1/positionRisk")
+    return client.get(path, base=base, signed=True)
+
+
+def _contracts(client, email):
+    for kind in (1, 2):
+        rows = _risks(client, email, kind)
         if not isinstance(rows, list):
             raise RuntimeError("合约仓位数据缺失")
         seen = set()
@@ -86,15 +97,25 @@ def _contracts(client, email):
 
 
 def _positions(client, email, margin, futures):
-    spot = client.get("/sapi/v4/sub-account/assets", {"email": email}, signed=True)
-    for asset, quantity in _balances(spot["balances"]):
+    for asset, quantity in _balances(client.balances(email)):
         yield asset, quantity * client.price(asset)
-    if margin:
+    unified = email is None and client.unified
+    if unified:
+        for row in client.get("/papi/v1/balance", base="papi", signed=True):
+            asset = row["asset"]
+            quantity = (
+                parse_amount(row["crossMarginAsset"])
+                - parse_amount(row["crossMarginBorrowed"])
+                - parse_amount(row["crossMarginInterest"])
+            )
+            if quantity and asset not in CASH:
+                yield asset, quantity * client.price(asset)
+    elif margin:
         wallet = client.margin(email)
         rows = wallet.get("marginUserAssetVoList", wallet.get("userAssets"))
         for asset, quantity in _balances(rows, margin=True):
             yield asset, quantity * client.price(asset)
-    if futures:
+    if futures or unified:
         yield from _contracts(client, email)
 
 

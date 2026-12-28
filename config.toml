@@ -11,7 +11,8 @@ leverage_limit = 1.0   # Chart only, sets the reference for Empty · 仅用于�
 
 # Sub-accounts | 子账户
 [accounts]
-# Empty for all, otherwise listed accounts only · 留空汇总全部，填写后仅汇总所列账户
+# Master is always included. · 母账户始终计入，保留名称 Master
+# Empty for all sub-accounts, otherwise listed ones only · 留空计入全部子账户，填写后仅选所列子账户
 # "Alias" = "sub-account email" · "别名" = "子账户邮箱"
 
 # Benchmarks | 行情基准

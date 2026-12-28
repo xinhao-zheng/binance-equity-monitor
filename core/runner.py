@@ -8,7 +8,7 @@ from math import fsum, isclose
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import DAY, HOUR, LOCAL, MINUTE, delivery, wecom
+from . import DAY, HOUR, LOCAL, MASTER, MINUTE, delivery, wecom
 from .accounts import Sample, fetch_equities, needs_review
 from .chart import render_set
 from .exposure import fetch_exposure
@@ -229,7 +229,8 @@ def check(client, settings, slot):
     sizes = "  ".join(f"{name}={len(png)}" for name, png in _images(report).items())
     risk, flows = report.end in report.risk, report.end in report.flows
     print(
-        f"accounts={len(report.accounts)}  markets={len(report.markets)}  "
+        f"master={MASTER in report.accounts}  accounts={len(report.accounts)}  "
+        f"markets={len(report.markets)}  "
         f"positions={risk}  transfers={flows}  {sizes}"
     )
     for label, warning in report.warnings.items():
