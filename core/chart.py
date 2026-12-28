@@ -72,11 +72,18 @@ def _time(slots):
     return np.asarray(slots, dtype="datetime64[ms]") + np.timedelta64(LOCAL.utcoffset(None), "ms")
 
 
-def _timeline(values, minutes):
+def _timeline(values, minutes, breaks=None, *, bar_ms=None, legacy_end=0):
     times = []
     for t in sorted(values):
-        if times and (expected := next_sample(times[-1], minutes)) < t:
-            times.append(expected)  # One gap breaks the line.
+        if times:
+            if bar_ms:
+                expected = times[-1] + (HOUR if times[-1] < legacy_end else bar_ms)
+            elif breaks is not None:
+                expected = breaks.get(t, t)
+            else:
+                expected = next_sample(times[-1], minutes)
+            if expected < t:
+                times.append(expected)  # One gap breaks the line.
         times.append(t)
     return times, _time(times)
 
@@ -183,13 +190,14 @@ def _market_color(source):
 
 
 def _markets(ax, r):
-    start = r.plot_start // HOUR * HOUR
+    start = r.market_start
     for label, prices in r.prices.items():
         color = _market_color(r.markets.get(label, label))
         if not prices:
             yield Line2D([], [], color=color, alpha=MARKET_ALPHA, label=f"{label} (N/A)")
             continue
-        times, x = _timeline(prices, (0,))
+        stamps = prices.keys() | {r.close}
+        times, x = _timeline(stamps, (0,), bar_ms=r.bar_ms, legacy_end=r.legacy_end)
         if times[0] > start:
             label += "*"
         y = (_values(times, prices) / prices[times[0]] - 1) * 100
@@ -281,7 +289,7 @@ def _positions(axes, x, times, r):
 
 def draw_equity(r: Report):
     total = r.total
-    times, x = _timeline(total, r.minutes)
+    times, x = _timeline(total, r.minutes, r.breaks)
     nav, adjusted = unit_curve(total, r.flows)
     net = (_values(times, nav) - 1) * 100
     dd = _values(times, drawdown(nav))

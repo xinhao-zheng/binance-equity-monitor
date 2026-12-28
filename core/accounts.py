@@ -3,7 +3,7 @@
 from decimal import Decimal, DecimalException
 from functools import cached_property
 from hashlib import sha256
-from math import isfinite
+from math import fsum, isclose, isfinite
 
 DATA_ERRORS = (KeyError, TypeError, ValueError, AttributeError, DecimalException, OverflowError)
 
@@ -14,6 +14,10 @@ class Sample:
     def __init__(self, client):
         self.client = client
         self._reads = {}
+        self.wallet_values: dict[str, dict[str, float]] = {}
+        self.inconsistent: bool = False
+        self.verified = set()
+        self.missing = set()
 
     def get(self, path, params=None, *, signed=False, base="spot"):
         key = (base, path, signed, tuple(sorted((params or {}).items())))
@@ -51,6 +55,58 @@ class Sample:
         if _email(wallet) != email:
             raise RuntimeError("杠杆账户标识不一致")
         return wallet
+
+    def verify_spot(self, accounts):
+        """Use the separate balance breakdown only during a review."""
+        if not self.wallet_values:
+            return
+        for alias, email in selected_accounts(self, accounts).items():
+            try:
+                rows = self.get("/sapi/v4/sub-account/assets", {"email": email}, signed=True)[
+                    "balances"
+                ]
+                total = Decimal(0)
+                for row in rows:
+                    units = sum(
+                        parse_amount(row.get(k, 0)) for k in ("free", "locked", "freeze", "withdrawing")
+                    )
+                    if units:
+                        total += units * self.price(row["asset"])
+                if _summary_differs(total, self.wallet_values[alias]["spot"], Decimal(1)):
+                    self.inconsistent = True
+                else:
+                    self.verified.add((alias, "spot"))
+            except (RuntimeError, *DATA_ERRORS):
+                # An unavailable cross-check is not evidence of a zero balance.
+                continue
+
+    def corroborated(self, old):
+        return bool(self.wallet_values) and all(
+            (alias, name) in self.verified
+            for alias, values in self.wallet_values.items()
+            for name, value in values.items()
+            if not isclose(old.get(alias, {}).get(name, 0), value, rel_tol=0.01)
+        )
+
+
+def needs_review(before, wallets, balances, sample, transfers):
+    if sample.inconsistent or (before and before.keys() != balances.keys()):
+        return True
+    if not before:
+        return False
+    for alias, parts in wallets.items():
+        current = sample.wallet_values.get(alias, {})
+        if any(value and not current.get(name) for name, value in parts.items()):
+            return True
+
+    def moved(previous, current, net):
+        base = previous + net
+        return base > 0 and abs(current - base) >= 0.30 * base
+
+    flows = transfers or {}
+    return moved(fsum(before.values()), fsum(balances.values()), fsum(flows.values())) or any(
+        moved(value, balances[name], flows.get(name, 0)) for name, value in before.items()
+    )
 
 
 def _email(row):
@@ -90,9 +146,21 @@ def _spot(client):
         page += 1
 
 
-def _futures(sample, email):
-    total = Decimal(0)
-    for kind, key in ((1, "futureAccountResp"), (2, "deliveryAccountResp")):
+def _summary_differs(total, summary, rate):
+    try:
+        reported = parse_amount(summary) * rate
+    except (DecimalException, RuntimeError):
+        return True
+    tolerance = max(1, max(abs(total), abs(reported)) * Decimal("0.05"))
+    return abs(total - reported) > tolerance
+
+
+def _futures(sample, email, alias):
+    values = {}
+    for kind, key, name, unit, field in (
+        (1, "futureAccountResp", "usdm", "USDT", "totalMarginBalance"),
+        (2, "deliveryAccountResp", "coinm", "BTC", "totalMarginBalanceOfBTC"),
+    ):
         data = sample.get(
             "/sapi/v2/sub-account/futures/account",
             {"email": email, "futuresType": kind},
@@ -101,7 +169,8 @@ def _futures(sample, email):
         if _email(data) != email or not isinstance(data["assets"], list):
             raise RuntimeError("合约账户返回不完整")
         seen = set()
-        funded = False
+        funded = set()
+        total = Decimal(0)
         for row in data["assets"]:
             asset = row["asset"]
             if not asset or asset in seen:
@@ -110,15 +179,24 @@ def _futures(sample, email):
             # Margin balance already includes unrealized P&L.
             balance = parse_amount(row["marginBalance"])
             if balance:
-                funded = True
+                funded.add(asset)
                 total += balance * sample.price(asset)
         if not funded:
-            reported = (
-                data["totalMarginBalance"] if kind == 1 else data.get("totalMarginBalanceOfBTC", 0)
-            )
+            reported = data[field] if kind == 1 else data.get(field, 0)
             if parse_amount(reported):
                 raise RuntimeError("合约保证金缺少分币种明细")
-    return total
+            if field in data:
+                sample.verified.add((alias, name))
+            elif not data["assets"]:
+                sample.missing.add((alias, name))
+        elif funded == {unit} and field in data:
+            # Mixed collateral can have a different reporting basis.
+            if _summary_differs(total, data[field], sample.price(unit)):
+                sample.inconsistent = True
+            else:
+                sample.verified.add((alias, name))
+        values[name] = total
+    return values
 
 
 def _status(client):
@@ -153,21 +231,28 @@ def selected_accounts(client, accounts: dict[str, str]) -> dict[str, str]:
 
 def _collect(sample, accounts):
     equities = {}
+    wallet_values = {}
+    sample.wallet_values = {}
+    sample.inconsistent = False
+    sample.verified.clear()
+    sample.missing.clear()
     spot = _spot(sample)
     if not accounts and spot.keys() != sample.status.keys():
         raise RuntimeError("子账户列表与现货汇总不一致")
     for alias, email, margin, futures in sample.wallets(accounts):
         if email not in spot:
             raise RuntimeError("所选子账户缺少现货汇总")
-        btc = spot[email]
+        btc_price = sample.price("BTC")
+        values = {"spot": spot[email] * btc_price}
         if margin:
-            btc += parse_amount(sample.margin(email)["totalNetAssetOfBtc"])
-        value = btc * sample.price("BTC")
+            values["margin"] = parse_amount(sample.margin(email)["totalNetAssetOfBtc"]) * btc_price
         if futures:
-            value += _futures(sample, email)
-        equities[alias] = float(value)
-        if not isfinite(equities[alias]):
+            values.update(_futures(sample, email, alias))
+        equities[alias] = float(sum(values.values()))
+        wallet_values[alias] = {name: float(value) for name, value in values.items()}
+        if not isfinite(equities[alias]) or not all(map(isfinite, wallet_values[alias].values())):
             raise RuntimeError("子账户权益超出有效范围")
+    sample.wallet_values = wallet_values
     return equities
 
 

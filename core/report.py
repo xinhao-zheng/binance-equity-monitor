@@ -108,6 +108,10 @@ class Report:
     changed: bool = False
     gap_ms: int = 0
     partial: bool = False
+    bar_ms: int = HOUR
+    legacy_end: int = 0
+    breaks: dict[int, int] | None = None
+    pending: int = 0
 
     @property
     def name(self):
@@ -119,7 +123,12 @@ class Report:
 
     @property
     def close(self):
-        return self.end // HOUR * HOUR
+        return self.end // self.bar_ms * self.bar_ms
+
+    @property
+    def market_start(self):
+        interval = HOUR if self.plot_start < self.legacy_end else self.bar_ms
+        return self.plot_start // interval * interval
 
     @property
     def plot_start(self):
@@ -155,7 +164,7 @@ class Report:
                 for name, series in self.account_flows.items()
             },
         )
-        beginning = view.plot_start // HOUR * HOUR
+        beginning = view.market_start
         view.prices = {
             k: {t: v for t, v in s.items() if beginning <= t <= self.close}
             for k, s in self.prices.items()
@@ -199,8 +208,15 @@ class Report:
             rows.append("账户组已变更，组合净值从本期起算。")
         elif len(total) == 1:
             rows.append("首笔采样。")
-        elif self.gap_ms and next_sample(self.end - self.gap_ms, self.minutes) < self.end:
+        elif self.gap_ms and (
+            self.end in self.breaks
+            if self.breaks is not None
+            else next_sample(self.end - self.gap_ms, self.minutes) < self.end
+        ):
             rows.append(f"距上次采样 {self.gap_ms // MINUTE} 分钟。缺测处断线。")
+        if self.pending:
+            when = datetime.fromtimestamp(self.pending / 1000, LOCAL)
+            rows.append(f"{when:%m-%d %H:%M} 权益待核，未计入曲线。")
         boundary = self.flow_boundary
         if boundary > self.start:
             since = datetime.fromtimestamp(boundary / 1000, LOCAL)

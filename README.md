@@ -1,7 +1,7 @@
 # binance-equity-monitor
 
 Read-only Binance sub-account monitoring. Hourly equity and exposure reports to WeCom.
-仅读取币安子账户。每小时第 10 分钟（UTC+8）采集权益与敞口，向企业微信依次推送 `ALL`、`30D`、`7D` 和摘要。
+仅读取币安子账户。每 5 分钟采样，每小时第 10 分钟（UTC+8）向企业微信推送 `ALL`、`30D`、`7D` 和摘要。
 
 ---
 
@@ -83,7 +83,7 @@ pm2 save
 pm2 logs binance-equity-monitor --lines 30 --nostream
 ```
 
-状态为 `online` 后可关闭 SSH。首次只有一个权益点。首轮核对日志中的 `snapshot` 和 `complete`，并确认群内收到三张图和摘要。
+状态为 `online` 后可关闭 SSH。采样时核对日志中的 `snapshot`，报送时核对 `complete` 及群内三张图和摘要。
 
 ---
 
@@ -91,8 +91,7 @@ pm2 logs binance-equity-monitor --lines 30 --nostream
 
 | 项目 | 行为 |
 |---|---|
-| `enabled_hour_offsets = ["10m"]` | 每小时第 10 分钟采样。行情取最近已收盘的现货小时线。 |
-| `send_hours = []` | 每小时推送。改为 `[8, 12, 20]` 仅在这三个小时发送，其他时段照常记账。 |
+| `config.toml` | 采样与报送分开设置，见文件头。行情取已收盘的 5 分钟线。 |
 | `send_text = true` | 附权益摘要，生成失败时尝试告警。关闭后仅发图片。 |
 | `[accounts]` | 留空自动发现全部子账户。用 `"别名" = "邮箱"` 限定范围。 |
 | `pm2 restart binance-equity-monitor` | 修改配置后重启。 |
@@ -106,6 +105,7 @@ pm2 logs binance-equity-monitor --lines 30 --nostream
 ## Continuity | 连续性
 
 - **账户**　汇总子账户现货、全仓杠杆净资产和合约保证金余额，含浮盈亏。母账户资产不计入。账户组变化时另起曲线，旧记录保留。
+- **复核**　扣除已知划转后，组合或子账户权益变动达 ±30%、钱包异常或账户组变化时复查。保留原始读数，确认的涨跌按实记录，待核点留空。
 - **划转**　按前一期净值调整份额，组内互转在组合层面相抵。每轮复核上期并轮流补查缺失区间。`partial` 表示曲线暂从最近缺口后起算。直接链上充提仍可能影响净值。`raw` 或 `unadjusted` 表示无法按份额核算，图中为原始权益变化。
 - **停机**　恢复后按下一采样时点接续，补查可得的划转及行情。缺失的历史权益留空。采样不等待策略调仓完成。
 - **推送**　限流或连接建立前失败最多重试两次。已确认和回执不明的消息均不重发。重启后续发最新一批的未发项，一小时后过期。遇到 `uncertain` 或 `failed` 时核对群消息和日志。

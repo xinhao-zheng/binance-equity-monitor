@@ -6,6 +6,8 @@ from hashlib import sha256
 from itertools import pairwise
 from math import fsum, isfinite
 
+from . import HOUR
+
 
 def _roster(aliases, amounts):
     # Reassigning an alias starts a new history.
@@ -19,6 +21,8 @@ class History:
     def __init__(self, path):
         self.risk, self.flows, self.account_flows = {}, {}, {}
         self.changed, self.gap_ms = False, 0
+        self.breaks = {}
+        self.legacy_end = 0
         self._window = None, 0, 0
         self.db = sqlite3.connect(path, timeout=10)
         self.db.executescript("""
@@ -35,10 +39,34 @@ class History:
                 roster TEXT, slot INTEGER, alias TEXT, amount REAL NOT NULL,
                 PRIMARY KEY (roster, slot, alias)
             );
+            CREATE TABLE IF NOT EXISTS snapshot_reviews (
+                slot INTEGER PRIMARY KEY, readings TEXT NOT NULL, status TEXT NOT NULL
+            );
         """)
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(snapshot_details)")}
+        for name, kind in (("wallets", "TEXT"), ("next_ms", "INTEGER")):
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE snapshot_details ADD COLUMN {name} {kind}")
 
     def close(self):
         self.db.close()
+
+    def baseline(self, end):
+        row = self.db.execute(
+            """SELECT amounts, wallets FROM snapshots LEFT JOIN snapshot_details USING (roster, slot)
+               WHERE slot < ? ORDER BY slot DESC, snapshots.rowid DESC LIMIT 1""",
+            (end,),
+        ).fetchone()
+        return (json.loads(row[0]), json.loads(row[1] or "{}")) if row else ({}, {})
+
+    def review(self, slot, readings):
+        with self.db:
+            self.db.execute(
+                """INSERT INTO snapshot_reviews VALUES (?, ?, 'pending')
+                   ON CONFLICT(slot) DO UPDATE SET readings=excluded.readings
+                   WHERE snapshot_reviews.status='pending'""",
+                (slot, json.dumps(readings, allow_nan=False)),
+            )
 
     def _observations(self, end):
         # Filtering by roster would splice the two A periods in A → AB → A.
@@ -121,6 +149,8 @@ class History:
         flow=None,
         observed_ms=None,
         account_flows=None,
+        wallets=None,
+        next_ms=None,
     ):
         key = _roster(aliases, amounts)
         with self.db:
@@ -129,12 +159,22 @@ class History:
                 (key, end, json.dumps(amounts, allow_nan=False)),
             )
             if inserted.rowcount:
+                self.db.execute("UPDATE snapshot_reviews SET status='confirmed' WHERE slot=?", (end,))
                 if flow is not None and not isfinite(flow):
                     raise ValueError("净划转金额无效")
                 metrics = json.dumps(risk, allow_nan=False) if risk else None
                 self.db.execute(
-                    "INSERT INTO snapshot_details VALUES (?, ?, ?, ?, ?)",
-                    (key, end, observed_ms, metrics, flow),
+                    """INSERT INTO snapshot_details
+                       (roster, slot, observed_ms, risk, flow, wallets, next_ms) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        key,
+                        end,
+                        observed_ms,
+                        metrics,
+                        flow,
+                        json.dumps(wallets or {}, allow_nan=False),
+                        next_ms,
+                    ),
                 )
                 for alias, net in (account_flows or {}).items():
                     if net is None:
@@ -157,13 +197,20 @@ class History:
         self._window = key, start, end
         curves = {name: {} for name in amounts}
         self.risk, self.flows, self.account_flows = {}, {}, {}
+        self.breaks, self.legacy_end = {}, 0
+        expected = None
         rows = self.db.execute(
-            """SELECT slot, amounts, risk, flow
+            """SELECT slot, amounts, risk, flow, next_ms
                FROM snapshots LEFT JOIN snapshot_details USING (roster, slot)
                WHERE roster=? AND slot BETWEEN ? AND ? ORDER BY slot""",
             (key, start, end),
         )
-        for slot, raw, metrics, net in rows:
+        for slot, raw, metrics, net, following in rows:
+            if expected is not None and expected < slot:
+                self.breaks[slot] = expected
+            if following is None:
+                self.legacy_end = slot
+            expected = following or slot + HOUR
             values = json.loads(raw)
             if values.keys() != amounts.keys():
                 raise RuntimeError("快照账户不一致")

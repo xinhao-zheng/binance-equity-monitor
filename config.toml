@@ -1,8 +1,9 @@
 # UTC+8
-enabled_hour_offsets = ["10m"]
-send_hours = []                 # [] = every hour · 每小时
+sample_minutes = 5   # 采样间隔，须整除 60。行情取最近收盘的 5 分钟线。
+send_minutes = [10]  # 报送分钟，须落在采样点。[10, 40] 每小时两次，[] 每次采样。
+send_hours = []      # 报送小时。[] 每小时，[8, 20] 仅早晚八点。
 send_text = true
-leverage_limit = 1.0            # chart only · 仅用于制图
+leverage_limit = 1.0 # 仅用于制图
 
 [accounts]
 # Alias = "sub-account email" · 留空汇总全部子账户

@@ -1,4 +1,4 @@
-"""Hourly portfolio reports · 子账户权益小时报。"""
+"""Portfolio reports · 子账户权益报告。"""
 
 from datetime import timedelta, timezone
 
