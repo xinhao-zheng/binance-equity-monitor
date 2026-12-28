@@ -302,7 +302,7 @@ def draw_equity(r: Report):
     FigureCanvasAgg(fig)
     axes = fig.subplots(7, 1, gridspec_kw={"height_ratios": list(HEIGHTS)})
     top, weights, bottom = axes[0], axes[5], axes[6]
-    _equity(top, x, net, dd, flow, equity, title, dd_alpha=0.09)
+    _equity(top, x, net, dd, flow, equity, title, dd_alpha=0.22)
     handles = [proxy]
     for i, (alias, balances) in enumerate(r.accounts.items()):
         color = _account_color(i)
@@ -323,7 +323,7 @@ def draw_equity(r: Report):
         _plot(weights, x, weight, label=alias, color=color, alpha=ACCOUNT_ALPHA, linewidth=2)
     handles.extend(_markets(top, r))
     columns = 2 if len(r.accounts) > 6 else 1
-    _legend(top, handles, columns=columns, framealpha=0.55)
+    _legend(top, handles, columns=columns, framealpha=0.78)
     _positions(axes[1:5], x, times, r)
     weights.set_ylabel("Strategy Position Ratio")
     _legend(weights, columns=columns)
@@ -333,7 +333,8 @@ def draw_equity(r: Report):
     for ax in axes[1:6]:
         ax.set_xlabel("Time")
     for ax in axes:
-        ax.grid(True, which="both", linestyle="--", linewidth=0.5, color=GRID, alpha=0.42, zorder=1)
+        alpha = 0.45 if ax is top else 0.42
+        ax.grid(True, which="both", linestyle="--", linewidth=0.5, color=GRID, alpha=alpha, zorder=1)
         if len(times) == 1:
             ax.set_xlim(*_time([r.plot_start, r.end]))
     for ax in fig.axes:
