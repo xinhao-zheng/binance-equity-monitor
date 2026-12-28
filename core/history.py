@@ -114,8 +114,32 @@ class History:
         span, complete = next(intervals, (None, False))
         return span if complete else None
 
+    def overlap(self, aliases, amounts, end):
+        """Revisit the hour before the previous observation, including after downtime."""
+        last = self.recent(aliases, amounts, end)
+        if not last:
+            return []
+        spans = [last]
+        earlier = self._intervals(_roster(aliases, amounts), len(amounts), last[0] - 1)
+        for span, _ in earlier:
+            if not span or span[2] <= last[2] - HOUR or span[2] != spans[-1][1]:
+                break
+            spans.append(span)
+        return spans[::-1]
+
     def repair(self, aliases, amounts, slot, transfers, *, recheck=False):
         key = _roster(aliases, amounts)
+        if recheck:
+            prior = dict(
+                self.db.execute(
+                    "SELECT alias, amount FROM account_flows WHERE roster=? AND slot=?", (key, slot)
+                )
+            )
+            if prior.keys() != amounts.keys():
+                return False
+            transfers = prior | transfers
+            if transfers == prior:
+                return False
         if (
             not isinstance(transfers, dict)
             or transfers.keys() != amounts.keys()

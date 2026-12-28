@@ -12,7 +12,7 @@ from . import DAY, HOUR, LOCAL, MASTER, MINUTE, delivery, wecom
 from .accounts import Sample, fetch_equities, needs_review
 from .chart import render_set
 from .exposure import fetch_exposure
-from .flows import fetch_flows
+from .flows import fetch_flows, flow_history
 from .history import History
 from .markets import FIVE_MINUTES, fetch_markets
 from .report import WINDOWS, Report, next_sample, risk_metrics
@@ -22,26 +22,26 @@ log = logging.getLogger(__name__)
 
 
 def _reconcile(sample, history, accounts, balances, end, full):
+    recent = history.overlap(accounts, balances, end)
+    batches = [(recent, True)] if recent else []
     # Rotate older gaps so one failed lookup cannot block the rest.
-    recent = history.recent(accounts, balances, end)
     missing = history.gaps(accounts, balances, end - 1) if full else []
-    spans = [recent] if recent else []
     if missing:
-        spans.append(missing[(end // HOUR) % len(missing)])
-    for span in spans:
-        slot, start, stop = span
-        recheck = span == recent
+        batches.append(([missing[(end // HOUR) % len(missing)]], False))
+    for spans, recheck in batches:
+        start = spans[0][1]
+        ends = [stop for _, _, stop in spans]
         try:
-            transfers = fetch_flows(sample, accounts, start, stop)
-            if recheck and all(
-                history.account_flows.get(alias, {}).get(slot) == net
-                for alias, net in transfers.items()
-            ):
-                continue
-            if history.repair(accounts, balances, slot, transfers, recheck=recheck):
-                log.info("transfers reconciled  %s", slot)
+            if len(spans) == 1:
+                totals = {ends[0]: fetch_flows(sample, accounts, start, ends[0], recheck=recheck)}
+            else:
+                totals = flow_history(sample, accounts, start, ends)
+            for slot, _, stop in spans:
+                net = totals[stop]
+                if net and history.repair(accounts, balances, slot, net, recheck=recheck):
+                    log.info("transfers reconciled  %s", slot)
         except (RuntimeError, ValueError) as exc:
-            log.warning("transfer check deferred  %s  %s", slot, exc)
+            log.warning("transfer check deferred  %s  %s", start, exc)
 
 
 class ReviewPending(RuntimeError):

@@ -1,6 +1,7 @@
 """Net cash flows in USDT · 母子账户净资金流。"""
 
 import re
+from bisect import bisect_left
 from datetime import datetime, timezone
 from decimal import Decimal
 from itertools import product
@@ -15,6 +16,8 @@ WEEK = 7 * DAY
 DEPOSIT = "/sapi/v1/capital/deposit/hisrec"
 SUB_DEPOSIT = "/sapi/v1/capital/deposit/subHisrec"
 WITHDRAW = "/sapi/v1/capital/withdraw/history"
+INCLUDED = {"SPOT", "MARGIN", "USDT_FUTURE", "COIN_FUTURE"}
+EXCLUDED = {"ISOLATED_MARGIN", "FUNDING", "EARN"}
 
 
 def _history(client, path, email, side, start, end):
@@ -93,7 +96,13 @@ def _event(path, row):
         raise RuntimeError("划转时间或账户无效")
     if not re.fullmatch("[A-Z0-9]+", asset) or not amount.is_finite() or amount <= 0:
         raise RuntimeError("划转币种或数量无效")
-    return time, src, dst, asset, amount
+    # Legacy records have no wallet fields. Keep their account-level treatment.
+    wallets = ("SPOT", "SPOT")
+    if "fromAccountType" in row or "toAccountType" in row:
+        wallets = row.get("fromAccountType"), row.get("toAccountType")
+    if not set(wallets) <= INCLUDED | EXCLUDED:
+        raise RuntimeError("划转钱包类型未知")
+    return time, src, dst, asset, amount, wallets
 
 
 def _events(client, emails, start, end):
@@ -101,7 +110,8 @@ def _events(client, emails, start, end):
     seen = {}
     for left in range(start + 1, end + 1, WEEK):
         right = min(end, left + WEEK - 1)
-        for email, side, path in product(emails, ("fromEmail", "toEmail"), (UNIVERSAL, SPOT)):
+        # Read typed transfers first. The spot history can repeat them without wallet types.
+        for path, email, side in product((UNIVERSAL, SPOT), emails, ("fromEmail", "toEmail")):
             for key, row in _history(client, path, email, side, left, right):
                 if row["status"] in ("FAILED", "FAILURE"):
                     continue
@@ -109,12 +119,10 @@ def _events(client, emails, start, end):
                 time, src, dst, *_ = event
                 if not left <= time <= right:
                     raise RuntimeError("划转时间超出查询区间")
-                if src == dst:
-                    continue
                 if email != (src if side == "fromEmail" else dst):
                     raise RuntimeError("划转明细与查询账户不符")
                 if key in seen:
-                    if seen[key] != event:
+                    if seen[key][:-1] != event[:-1] or (path == UNIVERSAL and seen[key] != event):
                         raise RuntimeError("同一划转编号的明细不一致")
                     continue
                 seen[key] = event
@@ -162,40 +170,61 @@ def _settled(client, path, start, end, email):
                 if amount <= 0:
                     raise RuntimeError("充提金额无效")
                 value = amount * _rate(client, row["coin"], time)
-                yield -value if path == WITHDRAW else value
+                yield time, -value if path == WITHDRAW else value
         if len(rows) < limit:
             return
 
 
-def fetch_flows(client, accounts: dict[str, str], start_ms: int, end_ms: int) -> dict[str, float]:
-    """Net inflow over (start, end]. Internal transfers cancel at portfolio level."""
-    if type(start_ms) is not int or type(end_ms) is not int or not 0 <= start_ms < end_ms:
-        raise RuntimeError("划转查询区间无效")
+def _postings(sample, roster, start, end):
+    # Only the master is absent from the full sub-account list.
+    aliases = {email: name for name, email in roster.items()}
+    master = None
+    for time, src, dst, asset, amount, wallets in _events(sample, sample.status, start, end):
+        if src == dst and (wallets[0] in INCLUDED) == (wallets[1] in INCLUDED):
+            continue
+        for email, wallet, qty in zip((src, dst), wallets, (-amount, amount)):
+            if email not in sample.status:
+                if master and master != email:
+                    raise RuntimeError("母账户划转对手方不一致")
+                master = email
+                aliases[email] = MASTER
+            if email in aliases:
+                value = qty * _rate(sample, asset, time) if wallet in INCLUDED else Decimal(0)
+                yield time, aliases[email], value
+    for path in (DEPOSIT, WITHDRAW):
+        for time, value in _capital(sample, path, start, end):
+            yield time, MASTER, value
+    for name, email in roster.items():
+        for time, value in _capital(sample, SUB_DEPOSIT, start, end, email):
+            yield time, name, value
+
+
+def flow_history(client, accounts, start, ends, *, recheck=True):
+    """Assign each posting to the first observation at or after settlement."""
     try:
         sample = client if isinstance(client, Sample) else Sample(client)
         roster = selected_accounts(sample, accounts)
-        # Query all sub-accounts, including those outside a selected reporting group.
-        net = dict.fromkeys(sample.status, Decimal(0))
-        other = set()
-        for timestamp, src, dst, asset, amount in _events(sample, net, start_ms, end_ms):
-            other.update({src, dst} - net.keys())
-            if len(other) > 1:
-                raise RuntimeError("母账户划转对手方不一致")
-            value = amount * _rate(sample, asset, timestamp)
-            if src in net:
-                net[src] -= value
-            if dst in net:
-                net[dst] += value
-        # Sub-account transfers are internal. External deposits and withdrawals are not.
-        master = -sum(net.values(), Decimal(0))
-        for path in (DEPOSIT, WITHDRAW):
-            master += sum(_capital(sample, path, start_ms, end_ms))
-        result = {MASTER: float(master)}
-        for name, email in roster.items():
-            deposits = _capital(sample, SUB_DEPOSIT, start_ms, end_ms, email)
-            result[name] = float(net[email] + sum(deposits))
-        if not all(map(isfinite, result.values())):
-            raise RuntimeError("资金流超出有效范围")
+        if not set(roster.values()) <= sample.status.keys():
+            raise RuntimeError("划转账户不完整")
+        # On replay only explicit postings may change a previously recorded balance.
+        base = {} if recheck else dict.fromkeys((MASTER, *roster), Decimal(0))
+        totals = {end: base.copy() for end in ends}
+        for time, name, value in _postings(sample, roster, start, ends[-1]):
+            net = totals[ends[bisect_left(ends, time)]]
+            net[name] = net.get(name, 0) + value
+        result = {}
+        for stop, amounts in totals.items():
+            net = {alias: float(value) for alias, value in amounts.items()}
+            if not all(map(isfinite, net.values())):
+                raise RuntimeError("资金流超出有效范围")
+            result[stop] = net
         return result
     except (*DATA_ERRORS, IndexError, OSError):
         raise RuntimeError("无法核实资金流或折算价格") from None
+
+
+def fetch_flows(client, accounts, start_ms, end_ms, *, recheck=False):
+    """Net inflow over (start, end]. Internal transfers cancel at portfolio level."""
+    if type(start_ms) is not int or type(end_ms) is not int or not 0 <= start_ms < end_ms:
+        raise RuntimeError("划转查询区间无效")
+    return flow_history(client, accounts, start_ms, [end_ms], recheck=recheck)[end_ms]
