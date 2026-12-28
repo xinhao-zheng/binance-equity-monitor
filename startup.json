@@ -1,0 +1,12 @@
+{
+  "apps": [{
+    "name": "binance-equity-monitor",
+    "cwd": "/home/ubuntu/binance-equity-monitor",
+    "script": "main.py",
+    "args": "run",
+    "interpreter": "/home/ubuntu/binance-equity-monitor/.venv/bin/python",
+    "instances": 1,
+    "watch": false,
+    "restart_delay": 10000
+  }]
+}

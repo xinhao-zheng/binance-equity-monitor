@@ -1,0 +1,20 @@
+# UTC+8
+enabled_hour_offsets = ["10m"]
+send_hours = []                 # [] = every hour · 每小时
+send_text = true
+leverage_limit = 1.0            # chart only · 仅用于制图
+
+[accounts]
+# Alias = "sub-account email" · 留空汇总全部子账户
+
+[markets]
+QQQB = "spot:QQQBUSDT"
+SPYB = "spot:SPYBUSDT"
+BTC  = "spot:BTCUSDT"
+ETH  = "spot:ETHUSDT"
+BNB  = "spot:BNBUSDT"
+
+[credentials]
+api_key = ""
+api_secret = ""
+wecom_webhook = ""

@@ -1,0 +1,183 @@
+"""One snapshot per roster per minute · 每组账户每分钟只记一份快照。"""
+
+import json
+import sqlite3
+from hashlib import sha256
+from itertools import pairwise
+from math import fsum, isfinite
+
+
+def _roster(aliases, amounts):
+    # Reassigning an alias starts a new history.
+    if aliases and aliases.keys() != amounts.keys():
+        raise ValueError("快照账户不一致")
+    roster = aliases or {label: label for label in amounts}
+    return sha256(json.dumps(roster, sort_keys=True).encode()).hexdigest()
+
+
+class History:
+    def __init__(self, path):
+        self.risk, self.flows, self.account_flows = {}, {}, {}
+        self.changed, self.gap_ms = False, 0
+        self._window = None, 0, 0
+        self.db = sqlite3.connect(path, timeout=10)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS snapshots (
+                roster TEXT, slot INTEGER, amounts TEXT NOT NULL,
+                PRIMARY KEY (roster, slot)
+            );
+            CREATE INDEX IF NOT EXISTS snapshots_by_slot ON snapshots(slot);
+            CREATE TABLE IF NOT EXISTS snapshot_details (
+                roster TEXT, slot INTEGER, observed_ms INTEGER, risk TEXT, flow REAL,
+                PRIMARY KEY (roster, slot)
+            );
+            CREATE TABLE IF NOT EXISTS account_flows (
+                roster TEXT, slot INTEGER, alias TEXT, amount REAL NOT NULL,
+                PRIMARY KEY (roster, slot, alias)
+            );
+        """)
+
+    def close(self):
+        self.db.close()
+
+    def _observations(self, end):
+        # Filtering by roster would splice the two A periods in A → AB → A.
+        return self.db.execute(
+            """SELECT roster, slot, observed_ms, flow,
+                      (SELECT COUNT(*) FROM account_flows
+                       WHERE roster=s.roster AND slot=s.slot)
+               FROM snapshots s LEFT JOIN snapshot_details USING (roster, slot)
+               WHERE slot<=? ORDER BY slot DESC, s.rowid DESC""",
+            (end,),
+        )
+
+    def previous(self, aliases, amounts, end):
+        row = self._observations(end - 1).fetchone()
+        if row and row[0] == _roster(aliases, amounts):
+            observed = row[2] if row[2] is not None else row[1]
+            if observed < end:
+                return observed
+        return None
+
+    def _intervals(self, key, count, end):
+        for current, prior in pairwise(self._observations(end)):
+            roster, slot, right, net, known = current
+            if roster != key or prior[0] != key:
+                break
+            left = prior[2]
+            valid = type(left) is int and type(right) is int and 0 <= left < right
+            yield (slot, left, right) if valid else None, net is not None and known == count
+
+    def gaps(self, aliases, amounts, end):
+        intervals = self._intervals(_roster(aliases, amounts), len(amounts), end)
+        return [span for span, complete in intervals if span and not complete]
+
+    def recent(self, aliases, amounts, end):
+        intervals = self._intervals(_roster(aliases, amounts), len(amounts), end - 1)
+        span, complete = next(intervals, (None, False))
+        return span if complete else None
+
+    def repair(self, aliases, amounts, slot, transfers, *, recheck=False):
+        key = _roster(aliases, amounts)
+        if (
+            not isinstance(transfers, dict)
+            or transfers.keys() != amounts.keys()
+            or any(type(n) not in (int, float) for n in transfers.values())
+        ):
+            raise ValueError("划转账户或金额无效")
+        try:
+            net = fsum(transfers.values())
+        except (OverflowError, ValueError):
+            raise ValueError("净划转金额无效") from None
+        if not isfinite(net):
+            raise ValueError("净划转金额无效")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            span, complete = next(self._intervals(key, len(amounts), slot), (None, False))
+            if not span or span[0] != slot or (complete and not recheck):
+                return False
+            self.db.execute(
+                "UPDATE snapshot_details SET flow=? WHERE roster=? AND slot=?", (net, key, slot)
+            )
+            self.db.executemany(
+                "INSERT OR REPLACE INTO account_flows VALUES (?, ?, ?, ?)",
+                ((key, slot, alias, float(amount)) for alias, amount in transfers.items()),
+            )
+        roster, start, end = self._window
+        if key == roster and start <= slot <= end:
+            self.flows[slot] = net
+            for alias, amount in transfers.items():
+                self.account_flows.setdefault(alias, {})[slot] = amount
+        return True
+
+    def record(
+        self,
+        aliases,
+        amounts,
+        start,
+        end,
+        *,
+        risk=None,
+        flow=None,
+        observed_ms=None,
+        account_flows=None,
+    ):
+        key = _roster(aliases, amounts)
+        with self.db:
+            inserted = self.db.execute(
+                "INSERT OR IGNORE INTO snapshots VALUES (?, ?, ?)",
+                (key, end, json.dumps(amounts, allow_nan=False)),
+            )
+            if inserted.rowcount:
+                if flow is not None and not isfinite(flow):
+                    raise ValueError("净划转金额无效")
+                metrics = json.dumps(risk, allow_nan=False) if risk else None
+                self.db.execute(
+                    "INSERT INTO snapshot_details VALUES (?, ?, ?, ?, ?)",
+                    (key, end, observed_ms, metrics, flow),
+                )
+                for alias, net in (account_flows or {}).items():
+                    if net is None:
+                        continue
+                    if alias not in amounts or not isfinite(net):
+                        raise ValueError("子账户净划转无效")
+                    self.db.execute(
+                        "INSERT INTO account_flows VALUES (?, ?, ?, ?)", (key, end, alias, net)
+                    )
+        prior = self._observations(end - 1).fetchone()
+        self.changed = bool(prior and prior[0] != key)
+        self.gap_ms = end - prior[1] if prior and not self.changed else 0
+        boundary = self.db.execute(
+            "SELECT MAX(slot) FROM snapshots WHERE slot<? AND roster<>?", (end, key)
+        ).fetchone()[0]
+        if boundary is not None:
+            # The last roster recorded in a shared minute determines continuity.
+            latest = self._observations(boundary).fetchone()[0]
+            start = max(start, boundary if latest == key else boundary + 1)
+        self._window = key, start, end
+        curves = {name: {} for name in amounts}
+        self.risk, self.flows, self.account_flows = {}, {}, {}
+        rows = self.db.execute(
+            """SELECT slot, amounts, risk, flow
+               FROM snapshots LEFT JOIN snapshot_details USING (roster, slot)
+               WHERE roster=? AND slot BETWEEN ? AND ? ORDER BY slot""",
+            (key, start, end),
+        )
+        for slot, raw, metrics, net in rows:
+            values = json.loads(raw)
+            if values.keys() != amounts.keys():
+                raise RuntimeError("快照账户不一致")
+            if metrics is not None:
+                self.risk[slot] = json.loads(metrics)
+            if net is not None:
+                self.flows[slot] = net
+            for label, value in values.items():
+                curves[label][slot] = value
+        rows = self.db.execute(
+            """SELECT alias, slot, amount FROM account_flows
+               WHERE roster=? AND slot BETWEEN ? AND ? ORDER BY slot""",
+            (key, start, end),
+        )
+        for alias, slot, net in rows:
+            self.account_flows.setdefault(alias, {})[slot] = net
+        return curves

@@ -1,0 +1,211 @@
+"""Portfolio returns and risk · 份额净值、回撤与敞口。"""
+
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from math import fsum, isclose
+
+from . import DAY, HOUR, LOCAL, MINUTE
+
+WINDOWS = (0, 30, 7)
+Series = dict[int, float]
+
+
+def next_sample(t, minutes):
+    """First scheduled minute strictly after the previous sample."""
+    minute = (t // MINUTE) % 60
+    delay = min((m - minute) % 60 or 60 for m in minutes)
+    return t + delay * MINUTE
+
+
+def change(values: Series, start: int, end: int):
+    if start >= end or values.get(start, 0) <= 0 or end not in values:
+        return None
+    return (values[end] / values[start] - 1) * 100
+
+
+def percent(value):
+    if value is None:
+        return "—"
+    return "0.00%" if abs(value) < 0.005 else f"{value:+.2f}%"
+
+
+def risk_metrics(positions, equity):
+    """Combine same-direction positions before measuring the largest underlying."""
+    if equity <= 0:
+        return {}
+    sides = {"long": defaultdict(float), "short": defaultdict(float)}
+    for wallet in positions.values():
+        for key, notional in wallet.items():
+            side, asset = key.split(":", 1)
+            sides[side][asset] += notional
+    out = {}
+    for name, assets in sides.items():
+        out[name] = fsum(assets.values()) * 100 / equity
+        out[name + "_count"] = len(assets)
+        out[name + "_max"] = max(assets.values(), default=0) * 100 / equity
+    out["net"] = out["long"] - out["short"]
+    return out
+
+
+def unit_curve(values: Series, flows: Series):
+    """Price each transfer at the preceding observed NAV."""
+    times = sorted(values)
+    first = next((t for t in times if values[t] > 0), None)
+    if first is None:
+        return {}, False
+    units = values[first]
+    nav, series = 1.0, {first: 1.0}
+    for t in times[1:]:
+        if t not in flows:
+            break
+        if t <= first:
+            continue
+        if nav == 0 and values[t] == flows[t] == 0:
+            series[t] = 0.0
+            continue
+        if nav <= 0:
+            break
+        # Full redemption leaves no units. Keep the last NAV for re-entry.
+        if values[t] == 0 and isclose(-flows[t], units * nav, rel_tol=1e-12):
+            units = 0
+            continue
+        units += flows[t] / nav
+        if units <= 0:
+            break
+        nav = values[t] / units
+        series[t] = nav
+    else:
+        return series, True
+    # If unit accounting breaks, use raw equity throughout the window.
+    return {t: values[t] / values[first] for t in times if t >= first}, False
+
+
+def drawdown(nav: Series):
+    peak = 0
+    curve = {}
+    for t in sorted(nav):
+        peak = max(peak, nav[t])
+        if peak > 0:
+            curve[t] = 100 * (nav[t] / peak - 1)
+    return curve
+
+
+@dataclass
+class Report:
+    end: int
+    days: int
+    accounts: dict[str, Series]
+    prices: dict[str, Series]
+    markets: dict[str, str]
+    warnings: dict[str, str]
+    portfolio: str = "Total"
+    minutes: tuple[int, ...] = (0,)
+    risk: dict[int, dict[str, float]] = field(default_factory=dict)
+    flows: Series = field(default_factory=dict)
+    leverage_limit: float = 1.0
+    account_flows: dict[str, Series] = field(default_factory=dict)
+    changed: bool = False
+    gap_ms: int = 0
+    partial: bool = False
+
+    @property
+    def name(self):
+        return f"{self.days}D" if self.days else "ALL"
+
+    @property
+    def start(self):
+        return min(next(iter(self.accounts.values())))
+
+    @property
+    def close(self):
+        return self.end // HOUR * HOUR
+
+    @property
+    def plot_start(self):
+        if self.start < self.end:
+            return self.start
+        return self.end - (self.days or 1) * DAY
+
+    @property
+    def flow_boundary(self):
+        # A missing transfer can turn a deposit into apparent profit.
+        times = next(iter(self.accounts.values())).keys()
+        missing = times - self.flows.keys()
+        for alias in self.accounts:
+            missing.update(times - self.account_flows.get(alias, {}).keys())
+        return max(missing, default=self.start)
+
+    def window(self, days):
+        start = max(self.start, self.end - days * DAY) if days else self.start
+        cutoff = max(start, self.flow_boundary)
+        accounts = {
+            k: {t: v for t, v in s.items() if cutoff <= t <= self.end} for k, s in self.accounts.items()
+        }
+        first = min(next(iter(accounts.values())))
+        view = replace(
+            self,
+            days=days,
+            partial=self.partial or cutoff > start,
+            accounts=accounts,
+            risk={t: row for t, row in self.risk.items() if first <= t <= self.end},
+            flows={t: v for t, v in self.flows.items() if first < t <= self.end},
+            account_flows={
+                name: {t: v for t, v in series.items() if first < t <= self.end}
+                for name, series in self.account_flows.items()
+            },
+        )
+        beginning = view.plot_start // HOUR * HOUR
+        view.prices = {
+            k: {t: v for t, v in s.items() if beginning <= t <= self.close}
+            for k, s in self.prices.items()
+        }
+        return view
+
+    def account_nav(self, alias: str) -> tuple[Series, bool]:
+        """Internal transfers change account units even when the portfolio flow is zero."""
+        return unit_curve(self.accounts[alias], self.account_flows.get(alias, {}))
+
+    @property
+    def total(self) -> Series:
+        series = self.accounts.values()
+        stamps = set.intersection(*(set(s) for s in series))
+        return {t: fsum(s[t] for s in series) for t in sorted(stamps)}
+
+    def summary(self):
+        total = self.total
+        end = datetime.fromtimestamp(self.end / 1000, LOCAL)
+        rows = [f"组合权益  ·  {end:%Y-%m-%d %H:%M}  UTC+8", f"合计  {total[self.end]:,.2f} USDT"]
+        rows.append(
+            "权益变化  "
+            + "   ".join(
+                f"{label} {percent(change(total, self.end - delta, self.end))}"
+                for label, delta in (("1H", HOUR), ("24H", DAY), ("7D", 7 * DAY), ("30D", 30 * DAY))
+            )
+        )
+        latest = self.risk.get(self.end)
+        if latest:
+            rows.append(
+                f"多头 {latest['long']:.2f}%   空头 {latest['short']:.2f}%   净敞口 {latest['net']:+.2f}%"
+            )
+        else:
+            rows.append("本期敞口留空。")
+        details = [f"{key}  {s[self.end]:,.2f} USDT" for key, s in self.accounts.items()]
+        if len("\n".join(details).encode()) <= 1200:
+            rows.extend(details)
+        else:
+            rows.append(f"{len(details)} 个子账户，明细见图。")
+        if self.changed:
+            rows.append("账户组已变更，组合净值从本期起算。")
+        elif len(total) == 1:
+            rows.append("首笔采样。")
+        elif self.gap_ms and next_sample(self.end - self.gap_ms, self.minutes) < self.end:
+            rows.append(f"距上次采样 {self.gap_ms // MINUTE} 分钟。缺测处断线。")
+        boundary = self.flow_boundary
+        if boundary > self.start:
+            since = datetime.fromtimestamp(boundary / 1000, LOCAL)
+            rows.append(f"划转待核，净值暂从 {since:%m-%d %H:%M} 起算。")
+        rows.append("权益变化含出入金。组合净值仅调整已识别划转。")
+        if self.warnings:
+            rows.append("行情缺失  " + "、".join(self.warnings)[:76])
+        return "\n".join(rows)
