@@ -1,7 +1,7 @@
 # binance-equity-monitor
 
-Read-only Binance sub-account monitoring. Hourly equity and exposure reports to WeCom.
-仅读取币安子账户。每 5 分钟采样，每小时第 10 分钟（UTC+8）向企业微信推送 `ALL`、`30D`、`7D` 和摘要。
+A read-only portfolio monitor for Binance sub-accounts. It tracks net asset value (NAV) by account. Identified transfers between accounts cancel out at the portfolio level.
+面向币安子账户的只读组合监控工具。各子账户独立核算净值，已识别的内部划转在组合层面相抵。
 
 ---
 
@@ -9,10 +9,10 @@ Read-only Binance sub-account monitoring. Hourly equity and exposure reports to 
 
 ```text
 .
-├── core/             # collection, accounting and delivery · 采集、核算与推送
-├── main.py           # entry point · 入口
+├── core/             # valuation, history and reports · 估值、历史与报表
+├── main.py           # check, once, run · 自检、单次采样与常驻运行
 ├── config.toml       # schedule, accounts and credentials · 调度、账户与凭据
-├── startup.json      # PM2
+├── startup.json      # PM2 process definition · PM2 进程配置
 ├── requirements.txt  # Matplotlib, NumPy, Pillow
 ├── README.md         # deployment and operation · 部署与运行
 └── LICENSE           # MITNC-1.0
@@ -20,95 +20,118 @@ Read-only Binance sub-account monitoring. Hourly equity and exposure reports to 
 
 ---
 
-## Deploy | 部署
+## Install | 部署
 
-Ubuntu 24.04 LTS · Python 3.12 · PM2
-
-首次部署使用 `ubuntu` 用户。项目独立运行，无需网页或行情数据中心。
-
-**1　上传**
-
-在 Windows 项目目录打开 PowerShell。将 `SERVER_IP` 换成服务器地址。仅向自己的服务器上传配置，首次连接先核对主机指纹。
+**Windows PowerShell** · Replace `SERVER_IP` and run from the project root. If the target directory exists, the script skips the upload.
+替换 `SERVER_IP`，在项目根目录执行。目标目录已存在时不上传。
 
 ```powershell
-$server = "ubuntu@SERVER_IP"
-ssh $server 'umask 077 && mkdir /home/ubuntu/binance-equity-monitor'
+$server = 'ubuntu@SERVER_IP'
+ssh $server 'mkdir -m 700 /home/ubuntu/binance-equity-monitor'
 if ($LASTEXITCODE -eq 0) {
     scp -r core main.py config.toml requirements.txt startup.json "${server}:/home/ubuntu/binance-equity-monitor/"
+    if ($LASTEXITCODE -eq 0) { ssh $server }
 }
 ```
 
-确认上传成功后执行 `ssh $server`。若目录已存在，先核对旧配置和 `data/`，上面的命令不会覆盖它们。
-
-**2　安装**
-
-以下命令在服务器上执行。已安装 PM2 的机器沿用原环境。
+**Ubuntu 24.04 LTS · Python 3.12** · Run the remaining commands on the server as `ubuntu`.
+以下命令均在服务器上以 `ubuntu` 用户执行。
 
 ```bash
-cd /home/ubuntu/binance-equity-monitor
-chmod 600 config.toml
-sudo apt-get update
-sudo apt-get install -y python3-venv fonts-noto-cjk ca-certificates
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-if ! command -v pm2 >/dev/null; then
-    sudo apt-get install -y nodejs npm && sudo npm install -g pm2
-fi
+cd /home/ubuntu/binance-equity-monitor &&
+chmod 600 config.toml &&
+sudo apt-get update &&
+sudo apt-get install -y python3-venv ca-certificates fonts-noto-cjk nano nodejs npm &&
+sudo npm install -g pm2 &&
+/usr/bin/python3 -m venv .venv &&
+.venv/bin/python -m pip install -r requirements.txt &&
+.venv/bin/python -m pip check
 ```
 
-**3　配置与自检**
+---
 
-若凭据为空，在服务器执行 `nano config.toml`，在 `[credentials]` 填写母账户只读密钥和企业微信群机器人完整地址。仅允许服务器出口 IP，关闭交易和提现。勿提交凭据。
+## Configuration | 配置
 
-`BINANCE_API_KEY`、`BINANCE_API_SECRET`、`WECOM_WEBHOOK` 可覆盖配置。密钥成对设置。
+```bash
+nano config.toml
+```
+
+Set the Binance master account’s read-only API key and secret under `[credentials]`. Add the full WeCom bot webhook URL. Restrict the key to the server’s outbound IP. Keep credentials out of Git.
+在 `[credentials]` 填写币安母账户的只读 API Key、Secret 和企业微信群机器人的完整 Webhook 地址。在币安将服务器出口 IP 加入密钥白名单。勿将凭据提交到 Git。
+
+With the [default settings](config.toml), the monitor samples every five minutes and reports at ten minutes past each hour (UTC+8).
+按[默认配置](config.toml)，每 5 分钟采样，每小时第 10 分钟报送（UTC+8）。
+
+---
+
+## Check | 自检
 
 ```bash
 .venv/bin/python main.py check
 ```
 
-核对 `webhook=format-ok`、账户数量、`markets=5`、`positions=True`、`transfers=True` 及三张图的字节数。自检只在内存中制图，机器人仅校验地址格式。若有缺项，先核对权限、时钟和网络。
+`check` reads live Binance data and renders charts in memory. It validates the webhook format without sending a message or saving a snapshot.
+`check` 读取币安实时数据，在内存中制图，不写入快照。仅校验 Webhook 格式，不推送。
 
-**4　常驻**
+| Output · 输出 | Expected · 预期 |
+|---|---|
+| `accounts` · `markets` | Expected counts, no market warnings · 账户数与基准数符合预期，行情无告警 |
+| Access · 访问 | `webhook=format-ok` · `positions=True` · `transfers=True` |
+| `ALL` · `30D` · `7D` | Three nonzero image sizes in bytes · 三张图的字节数均大于零 |
+
+---
+
+## Run | 运行
+
+After the checks pass, start a single instance of `main.py run` through PM2.
+自检通过后，用 PM2 启动一个 `main.py run` 进程。
 
 ```bash
-pm2 start startup.json
-pm2 status
+pm2 start startup.json &&
+pm2 status &&
 pm2 startup
 ```
 
-首次启用开机自启时，复制并执行 `pm2 startup` 输出的整条 `sudo` 命令。若同一用户已配置 PM2 自启，可跳过此步。确认进程列表后保存。
+Confirm `online` and run the full `sudo` command printed by `pm2 startup`. Then save the process list.
+确认进程为 `online`，执行 `pm2 startup` 输出的整条 `sudo` 命令，再保存进程列表。
 
 ```bash
-pm2 save
+pm2 save &&
 pm2 logs binance-equity-monitor --lines 30 --nostream
 ```
 
-状态为 `online` 后可关闭 SSH。采样时核对日志中的 `snapshot`，报送时核对 `complete` 及群内三张图和摘要。
+Check the log for `snapshot` after sampling and `complete` after delivery. Verify `ALL`, `30D`, `7D` and the optional equity summary in WeCom.
+采样后查 `snapshot`，报送后查 `complete`。首期在企业微信群核对 `ALL`、`30D`、`7D` 三张图及可选的权益摘要。
 
----
-
-## Operation | 运行
-
-| 项目 | 行为 |
+| Command · 命令 | Effect · 作用 |
 |---|---|
-| `config.toml` | 采样与报送分开设置，见文件头。行情取已收盘的 5 分钟线。 |
-| `send_text = true` | 附权益摘要，生成失败时尝试告警。关闭后仅发图片。 |
-| `[accounts]` | 留空自动发现全部子账户。用 `"别名" = "邮箱"` 限定范围。 |
-| `pm2 restart binance-equity-monitor` | 修改配置后重启。 |
-| `pm2 stop binance-equity-monitor` | 暂停采样。 |
-| `data/equity.sqlite3` | 账户历史、行情缓存与发送进度。升级保留此文件，定期用 SQLite 在线备份。 |
+| `pm2 restart binance-equity-monitor` | Reload the configuration. · 重启并读取新配置。 |
+| `pm2 stop binance-equity-monitor` | Pause sampling and delivery. · 暂停采样与报送。 |
+| `.venv/bin/python main.py once` | Write one snapshot and three local charts without sending. · 记录一次快照，保存三张图，不推送。 |
 
-`.venv/bin/python main.py once` 立即记录一次并保存三张图，不推送。常驻时只启动一个 `run` 进程。从 `equity-monitor` 或 `portfolio-report` 迁移时，先停旧进程，备份并沿用 `data/`，保留账户别名。在新路径重建 `.venv`，仅启动新进程。
+Only the latest batch can resume, within one hour of its scheduled time. For `uncertain` or `failed`, check WeCom and the log. The monitor never resends a message if the receipt is unknown.
+仅在报送时点后一小时内续发最新一批的未发项。遇 `uncertain` 或 `failed`，核对群消息和日志。回执不明的消息不重发。
 
 ---
 
-## Continuity | 连续性
+## Accounting | 核算
 
-- **账户**　汇总子账户现货、全仓杠杆净资产和合约保证金余额，含浮盈亏。母账户资产不计入。账户组变化时另起曲线，旧记录保留。
-- **复核**　扣除已知划转后，组合或子账户权益变动达 ±30%、钱包异常或账户组变化时复查。保留原始读数，确认的涨跌按实记录，待核点留空。
-- **划转**　按前一期净值调整份额，组内互转在组合层面相抵。每轮复核上期并轮流补查缺失区间。`partial` 表示曲线暂从最近缺口后起算。直接链上充提仍可能影响净值。`raw` 或 `unadjusted` 表示无法按份额核算，图中为原始权益变化。
-- **停机**　恢复后按下一采样时点接续，补查可得的划转及行情。缺失的历史权益留空。采样不等待策略调仓完成。
-- **推送**　限流或连接建立前失败最多重试两次。已确认和回执不明的消息均不重发。重启后续发最新一批的未发项，一小时后过期。遇到 `uncertain` 或 `failed` 时核对群消息和日志。
+**Equity** · Portfolio equity in USDT covers sub-account spot balances, net cross-margin assets and futures margin balances including unrealized P&L. It excludes the master account.
+**权益** · 以 USDT 汇总子账户现货、全仓杠杆净资产及合约保证金余额，含未实现盈亏。母账户资产不计入。
+
+**Transfers** · Equity changes in the summary include cash flows. The monitor converts identified transfers into units at the previous NAV. Direct on-chain deposits and withdrawals can still affect returns.
+**划转** · 摘要中的权益变化含出入金。已识别的划转按上期净值折算份额，直接链上充提仍可能影响收益率。
+
+**Review** · After adjusting for known transfers, the monitor rechecks any change of 30% or more in account or portfolio equity. It stores unverified readings and plots only confirmed values.
+**复核** · 扣除已知划转后，组合或子账户权益涨跌达 30% 时复核。确认的涨跌照实记录，待核读数留存，不计入曲线。
+
+**History** · Keep `config.toml` and `data/equity.sqlite3` across upgrades. Changing accounts or aliases starts a new series and preserves the old one. Missed samples remain gaps.
+**历史** · 升级时保留 `config.toml` 和 `data/equity.sqlite3`。变更账户或别名会另起曲线，旧记录保留。缺测处留空。
+
+| Status · 状态 | Meaning · 含义 |
+|---|---|
+| `partial` | NAV restarts where the latest gap in transfer records ends. · 从最近一次划转记录缺口的终点重算净值。 |
+| `raw` · `unadjusted` | Equity changes without transfer adjustments, for a sub-account and the portfolio respectively. · 子账户与组合分别按原始权益计算变化。 |
 
 ---
 

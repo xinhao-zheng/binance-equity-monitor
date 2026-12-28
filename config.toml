@@ -1,13 +1,22 @@
-# UTC+8
-sample_minutes = 5   # 采样间隔，须整除 60。行情取最近收盘的 5 分钟线。
-send_minutes = [10]  # 报送分钟，须落在采样点。[10, 40] 每小时两次，[] 每次采样。
-send_hours = []      # 报送小时。[] 每小时，[8, 20] 仅早晚八点。
-send_text = true
-leverage_limit = 1.0 # 仅用于制图
+# Schedule | 调度
+# UTC+8 · Send when both hour and minute match · 报送须同时匹配小时和分钟
+sample_minutes = 5     # Every N minutes from the hour. N must divide 60. · 从整点起每 N 分钟采样，N 须整除 60
+send_minutes = [10]    # Sample times only, [] for every sample · 仅填采样分钟，[] 每次采样均报送
+send_hours = []        # Hours 0–23, [] for every hour · 报送小时 0–23，[] 每小时
+# Example · 示例   send_minutes = [10], send_hours = [8, 20] → 08:10, 20:10
 
+# Report | 报表
+send_text = true       # Summary and alerts on report failure · 权益摘要与报表生成失败告警
+leverage_limit = 1.0   # Chart only, sets the reference for Empty · 仅用于计算图中的空余仓位
+
+# Sub-accounts | 子账户
 [accounts]
-# Alias = "sub-account email" · 留空汇总全部子账户
+# Empty for all, otherwise listed accounts only · 留空汇总全部，填写后仅汇总所列账户
+# "Alias" = "sub-account email" · "别名" = "子账户邮箱"
 
+# Benchmarks | 行情基准
+# Five-minute closes in USDT · 以 USDT 计价的 5 分钟收盘价
+# spot / fapi · Spot / USDⓈ-M futures · 现货 / U 本位合约
 [markets]
 QQQB = "spot:QQQBUSDT"
 SPYB = "spot:SPYBUSDT"
@@ -15,7 +24,14 @@ BTC  = "spot:BTCUSDT"
 ETH  = "spot:ETHUSDT"
 BNB  = "spot:BNBUSDT"
 
+# Credentials | 凭据
 [credentials]
+# Read-only Binance master account key · 币安母账户只读密钥
+# If either BINANCE_API_KEY or BINANCE_API_SECRET is set, both values come from the environment.
+# BINANCE_API_KEY 与 BINANCE_API_SECRET 任设一项，两项均从环境读取。
 api_key = ""
 api_secret = ""
+
+# Full WeCom webhook URL · 企业微信群机器人完整地址
+# WECOM_WEBHOOK takes precedence. · 环境变量 WECOM_WEBHOOK 优先。
 wecom_webhook = ""
