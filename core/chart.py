@@ -18,7 +18,7 @@ from . import HOUR, LOCAL
 from .report import WINDOWS, Report, drawdown, next_sample, unit_curve
 
 FONTS = Path(__file__).with_name("fonts")
-BG, GRID, TEXT, WHITE = "#000000", "#35383b", "#c7cbd0", "#ffffff"
+BG, GRID, TEXT, WHITE = "#191A19", "#464947", "#CFD2D1", "#F1F0EA"
 LONG, SHORT, EMPTY = "#7db2a7", "#b57f93", "#424b56"
 ACCOUNT_ALPHA, MARKET_ALPHA, LABEL_ALPHA = 0.70, 0.40, 0.84
 ACCOUNTS = ("#9ed8ff", "#e9c6fc", "#9ee1bb", "#f3bdc9", "#9fdee0", "#ced59d", "#b5c5f7", "#eec5a3")
@@ -56,7 +56,7 @@ def _style():
         "font.family": _fonts(),
         "axes.unicode_minus": False,
         "axes.edgecolor": GRID,
-        "axes.facecolor": "#060606",
+        "axes.facecolor": "#1E201F",
         "axes.titlecolor": WHITE,
         "axes.labelcolor": TEXT,
         "figure.facecolor": BG,
