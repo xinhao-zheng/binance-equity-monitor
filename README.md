@@ -62,8 +62,8 @@ Set the Binance master account’s read-only API key and secret under `[credenti
 With the [default settings](config.toml), the monitor samples every five minutes and reports at ten minutes past each hour (UTC+8).
 按[默认配置](config.toml)，每 5 分钟采样，每小时第 10 分钟报送（UTC+8）。
 
-`Master` is always included. Leave `[accounts]` empty for all sub-accounts or list the ones to include.
-母账户 `Master` 始终计入。`[accounts]` 留空时汇总全部子账户，填写后仅计入所列子账户。
+`portfolio_accounts` selects the entire portfolio by alias. Use `[]` for all available accounts or list each member, including `Master` if needed. Leave `[accounts]` empty for automatic sub-account aliases.
+`portfolio_accounts` 按别名确定统计范围。`[]` 计入全部可用账户，指定名单时仅计入所列账户，母账户填 `Master`。`[accounts]` 留空时自动生成子账户别名。
 
 ---
 
@@ -78,7 +78,7 @@ With the [default settings](config.toml), the monitor samples every five minutes
 
 | Output · 输出 | Expected · 预期 |
 |---|---|
-| `master=True` · `accounts` · `markets` | Account count includes the master. No market warnings. · 账户数含母账户，行情无告警 |
+| `master` · `accounts` · `markets` | Check membership and market count. · 核对母账户是否计入、账户数与行情数 |
 | Access · 访问 | `webhook=format-ok` · `positions=True` · `transfers=True` |
 | `ALL` · `30D` · `7D` | Three nonzero image sizes in bytes · 三张图的字节数均大于零 |
 
@@ -122,14 +122,14 @@ Only the latest batch can resume, within one hour of its scheduled time. For `un
 **Equity** · Sum spot, net cross margin and futures margin balances including unrealized P&L. A Portfolio Margin master uses actual equity in place of cross margin and futures (1 USD ≈ 1 USDT). Funding, Earn and isolated margin accounts are excluded.
 **权益** · 汇总现货、全仓杠杆净资产和合约保证金余额，含未实现盈亏。母账户启用统一账户时，以实际权益替代全仓杠杆及合约余额（1 USD ≈ 1 USDT）。不含资金钱包、理财和逐仓杠杆账户。
 
-**Cash flows** · Internal transfers adjust account units and cancel out in the portfolio. Spot deposits and completed master withdrawals adjust units at the previous NAV. Fees remain costs. Unidentified flows can affect returns.
-**资金流** · 内部划转调整各账户份额，组合层面相抵。现货充值到账和母账户提现完成后，按上期净值折算份额，手续费计入成本。摘要含出入金，未识别的资金流可能影响收益率。
+**Cash flows** · Internal transfers cancel. Confirmed flows across the portfolio boundary adjust units. Fees remain costs. Missing records can affect returns.
+**资金流** · 组合内划转相抵。跨范围划转、现货充值和母账户提现按确认流水调整份额，手续费计入成本。未识别的资金流可能影响收益率。
 
 **Review** · After adjusting for known transfers, the monitor rechecks any change of 30% or more in account or portfolio equity. It stores unverified readings and plots only confirmed values.
 **复核** · 扣除已知划转后，组合或子账户权益涨跌达 30% 时复核。确认的涨跌照实记录，待核读数留存，不计入曲线。
 
-**History** · Keep `config.toml` and `data/equity.sqlite3` across upgrades. Adding the master or changing accounts or aliases starts a new series. Old records and gaps are preserved.
-**历史** · 升级时保留 `config.toml` 和 `data/equity.sqlite3`。首次计入母账户、变更账户或别名均另起曲线。旧记录保留，缺测处留空。
+**History** · Keep `config.toml` and `data/equity.sqlite3`. A narrower portfolio reuses matching account histories. Exposure is omitted when excluded wallets held funds or their balances are unknown.
+**历史** · 升级时保留 `config.toml` 和 `data/equity.sqlite3`。缩小范围时沿用身份匹配的账户历史。被排除的钱包有余额或余额未知时，原合并持仓留空。
 
 | Status · 状态 | Meaning · 含义 |
 |---|---|

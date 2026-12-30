@@ -13,8 +13,9 @@ DATA_ERRORS = (KeyError, TypeError, ValueError, AttributeError, DecimalException
 class Sample:
     """Cache successful reads for one observation."""
 
-    def __init__(self, client):
+    def __init__(self, client, portfolio=()):
         self.client = client
+        self.portfolio = portfolio
         self._reads = {}
         self.wallet_values: dict[str, dict[str, float]] = {}
         self.inconsistent: bool = False
@@ -49,9 +50,17 @@ class Sample:
             return False
         return ("portfolio" in previous) != ("portfolio" in current)
 
+    def roster(self, accounts):
+        available = {MASTER: None, **selected_accounts(self, accounts)}
+        if not self.portfolio:
+            return available
+        if set(self.portfolio) - available.keys():
+            raise RuntimeError("portfolio_accounts 包含未知账户")
+        return {name: available[name] for name in self.portfolio}
+
     def wallets(self, accounts):
         status = self.status
-        for alias, email in {MASTER: None, **selected_accounts(self, accounts)}.items():
+        for alias, email in self.roster(accounts).items():
             info = self.master if email is None else status[email]
             margin = info["isMarginEnabled"]
             futures = info["isFutureEnabled"]
@@ -270,11 +279,13 @@ def _collect(sample, accounts):
     # Master flows depend on all sub-accounts, even when reporting a subset.
     if spot.keys() != sample.status.keys():
         raise RuntimeError("子账户列表与现货汇总不一致")
-    # Read the master's own spot wallet once, separately from sub-account totals.
-    rows = sample.get("/sapi/v1/asset/wallet/balance", {"quoteAsset": "USDT"}, signed=True)
-    (master_spot,) = [parse_amount(row["balance"]) for row in rows if row["walletName"] == "Spot"]
     for alias, email, margin, futures in sample.wallets(accounts):
-        values = {"spot": master_spot if email is None else spot[email] * sample.price("BTC")}
+        if email is None:
+            rows = sample.get("/sapi/v1/asset/wallet/balance", {"quoteAsset": "USDT"}, signed=True)
+            (balance,) = [parse_amount(row["balance"]) for row in rows if row["walletName"] == "Spot"]
+        else:
+            balance = spot[email] * sample.price("BTC")
+        values = {"spot": balance}
         if email is None and sample.unified:
             # Portfolio Margin reports combined cross-margin and derivatives equity in USD.
             values["portfolio"] = parse_amount(

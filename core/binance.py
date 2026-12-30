@@ -20,6 +20,7 @@ SIGNED = {
         "/api/v3/account",
         "/sapi/v1/account/info",
         "/sapi/v1/asset/wallet/balance",
+        "/sapi/v1/asset/transfer",
         "/sapi/v1/margin/account",
         "/sapi/v1/capital/deposit/hisrec",
         "/sapi/v1/capital/deposit/subHisrec",

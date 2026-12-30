@@ -81,7 +81,7 @@ def _confirmed(candidates, before, wallets):
     raise ReviewPending("本期权益待核，原始读数已保留，未计入曲线。")
 
 
-def _capture(client, accounts, end, history, probe):
+def _capture(client, accounts, end, history, probe, portfolio=()):
     before, wallets = history.baseline(accounts, end)
     readings, candidates = [], []
     transfers = first = None
@@ -90,7 +90,7 @@ def _capture(client, accounts, end, history, probe):
             if not probe and time.time() * 1000 + 2000 >= end + MINUTE:
                 break
             time.sleep(2)
-        sample = Sample(client)
+        sample = Sample(client, portfolio)
         try:
             balances = fetch_equities(sample, accounts)
         except RuntimeError as exc:
@@ -173,7 +173,11 @@ def _quotes(client, history, markets, first, end, full):
 def collect(client, settings, slot, history, *, probe=False, full=True):
     end = int(slot.timestamp()) * 1000
     accounts = settings.accounts
-    sample, balances, observed, transfers = _capture(client, accounts, end, history, probe)
+    portfolio = settings.portfolio_accounts
+    history.select(accounts, portfolio)
+    if portfolio:
+        accounts = {k: v for k, v in accounts.items() if k in portfolio}
+    sample, balances, observed, transfers = _capture(client, accounts, end, history, probe, portfolio)
 
     risk = {}
     try:

@@ -8,10 +8,11 @@ from itertools import product
 from math import isfinite
 
 from . import DAY, MASTER, MINUTE
-from .accounts import DATA_ERRORS, Sample, parse_amount, selected_accounts
+from .accounts import DATA_ERRORS, Sample, parse_amount
 
 UNIVERSAL = "/sapi/v1/sub-account/universalTransfer"
 SPOT = "/sapi/v1/sub-account/sub/transfer/history"
+FUNDING = "/sapi/v1/asset/transfer"
 WEEK = 7 * DAY
 DEPOSIT = "/sapi/v1/capital/deposit/hisrec"
 SUB_DEPOSIT = "/sapi/v1/capital/deposit/subHisrec"
@@ -20,19 +21,23 @@ INCLUDED = {"SPOT", "MARGIN", "USDT_FUTURE", "COIN_FUTURE"}
 EXCLUDED = {"ISOLATED_MARGIN", "FUNDING", "EARN"}
 
 
-def _history(client, path, email, side, start, end):
-    limit = 500 if path == UNIVERSAL else 200
-    params = {side: email, "startTime": start, "endTime": end, "limit": limit}
+def _history(client, path, value, field, start, end):
+    limit = {UNIVERSAL: 500, SPOT: 200, FUNDING: 100}[path]
+    size, index = ("size", "current") if path == FUNDING else ("limit", "page")
+    params = {field: value, "startTime": start, "endTime": end, size: limit}
     seen = set()
     total = None
     page = 1
     while True:
-        data = client.get(path, dict(params, page=page), signed=True)
-        if path == UNIVERSAL:
-            count = data["totalCount"]
+        data = client.get(path, {**params, index: page}, signed=True)
+        if path != SPOT:
+            if path == FUNDING:
+                count, rows = data["total"], data.get("rows", [])
+            else:
+                count, rows = data["totalCount"], data["result"]
             if type(count) is not int or count < 0 or total not in (None, count):
                 raise RuntimeError("划转总数缺失或发生变化")
-            total, rows = count, data["result"]
+            total = count
         else:
             rows = data
         if not isinstance(rows, list) or len(rows) > limit:
@@ -129,6 +134,25 @@ def _events(client, emails, start, end):
                 yield event
 
 
+def _funding(client, start, end):
+    """Only the selected master's trading wallets are inside the boundary."""
+    for left in range(start + 1, end + 1, WEEK):
+        right = min(end, left + WEEK - 1)
+        for wallet, sign in product(("MAIN", "MARGIN", "UMFUTURE", "CMFUTURE"), (1, -1)):
+            kind = f"FUNDING_{wallet}" if sign > 0 else f"{wallet}_FUNDING"
+            for _, row in _history(client, FUNDING, kind, "type", left, right):
+                if row["status"] == "FAILED":
+                    continue
+                time, asset, amount = row["timestamp"], row["asset"], parse_amount(row["amount"])
+                if row["type"] != kind or row["status"] != "CONFIRMED":
+                    raise RuntimeError("资金钱包划转类型或状态未确认")
+                if type(time) is not int or not left <= time <= right:
+                    raise RuntimeError("资金钱包划转时间超出查询区间")
+                if not re.fullmatch("[A-Z0-9]+", asset) or amount <= 0:
+                    raise RuntimeError("资金钱包划转币种或数量无效")
+                yield time, sign * amount * _rate(client, asset, time)
+
+
 def _capital(client, path, start, end, email=None):
     # Leave one day for the settlement lookback within Binance's 90-day query window.
     span = 88 * DAY
@@ -177,13 +201,14 @@ def _settled(client, path, start, end, email):
 
 def _postings(sample, roster, start, end):
     # Only the master is absent from the full sub-account list.
-    aliases = {email: name for name, email in roster.items()}
+    aliases = {email: name for name, email in roster.items() if email}
     master = None
-    for time, src, dst, asset, amount, wallets in _events(sample, sample.status, start, end):
+    emails = sample.status if MASTER in roster else aliases
+    for time, src, dst, asset, amount, wallets in _events(sample, emails, start, end):
         if src == dst and (wallets[0] in INCLUDED) == (wallets[1] in INCLUDED):
             continue
         for email, wallet, qty in zip((src, dst), wallets, (-amount, amount)):
-            if email not in sample.status:
+            if MASTER in roster and email not in sample.status:
                 if master and master != email:
                     raise RuntimeError("母账户划转对手方不一致")
                 master = email
@@ -191,10 +216,15 @@ def _postings(sample, roster, start, end):
             if email in aliases:
                 value = qty * _rate(sample, asset, time) if wallet in INCLUDED else Decimal(0)
                 yield time, aliases[email], value
-    for path in (DEPOSIT, WITHDRAW):
-        for time, value in _capital(sample, path, start, end):
+    if MASTER in roster:
+        for time, value in _funding(sample, start, end):
             yield time, MASTER, value
+        for path in (DEPOSIT, WITHDRAW):
+            for time, value in _capital(sample, path, start, end):
+                yield time, MASTER, value
     for name, email in roster.items():
+        if name == MASTER:
+            continue
         for time, value in _capital(sample, SUB_DEPOSIT, start, end, email):
             yield time, name, value
 
@@ -203,11 +233,11 @@ def flow_history(client, accounts, start, ends, *, recheck=True):
     """Assign each posting to the first observation at or after settlement."""
     try:
         sample = client if isinstance(client, Sample) else Sample(client)
-        roster = selected_accounts(sample, accounts)
-        if not set(roster.values()) <= sample.status.keys():
+        roster = sample.roster(accounts)
+        if any(email and email not in sample.status for email in roster.values()):
             raise RuntimeError("划转账户不完整")
         # On replay only explicit postings may change a previously recorded balance.
-        base = {} if recheck else dict.fromkeys((MASTER, *roster), Decimal(0))
+        base = {} if recheck else dict.fromkeys(roster, Decimal(0))
         totals = {end: base.copy() for end in ends}
         for time, name, value in _postings(sample, roster, start, ends[-1]):
             net = totals[ends[bisect_left(ends, time)]]

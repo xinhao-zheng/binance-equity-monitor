@@ -26,6 +26,7 @@ class History:
         self.breaks = {}
         self.legacy_end = 0
         self._window = None, 0, 0
+        self._sources = set()
         self.db = sqlite3.connect(path, timeout=10)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS snapshots (
@@ -52,6 +53,17 @@ class History:
 
     def close(self):
         self.db.close()
+
+    def select(self, aliases, portfolio):
+        """Reuse larger rosters only when all selected identities still match."""
+        self._sources.clear()
+        if not portfolio:
+            return
+        for key, raw in self.db.execute("SELECT roster, amounts FROM snapshots GROUP BY roster"):
+            names = json.loads(raw)
+            prior = {name: aliases.get(name, name) for name in names}
+            if set(portfolio) < names.keys() and _roster(prior, names) == key:
+                self._sources.add(key)
 
     def baseline(self, aliases, end):
         row = self.db.execute(
@@ -90,7 +102,7 @@ class History:
 
     def previous(self, aliases, amounts, end):
         row = self._observations(end - 1).fetchone()
-        if row and row[0] == _roster(aliases, amounts):
+        if row and (row[0] in self._sources or row[0] == _roster(aliases, amounts)):
             observed = row[2] if row[2] is not None else row[1]
             if observed < end:
                 return observed
@@ -99,7 +111,7 @@ class History:
     def _intervals(self, key, count, end):
         for current, prior in pairwise(self._observations(end)):
             roster, slot, right, net, known = current
-            if roster != key or prior[0] != key:
+            if roster != key or (prior[0] != key and prior[0] not in self._sources):
                 break
             left = prior[2]
             valid = type(left) is int and type(right) is int and 0 <= left < right
@@ -217,47 +229,67 @@ class History:
                     self.db.execute(
                         "INSERT INTO account_flows VALUES (?, ?, ?, ?)", (key, end, alias, net)
                     )
+        return self.read(aliases, amounts, start, end)
+
+    def read(self, aliases, amounts, start, end):
+        key = _roster(aliases, amounts)
         prior = self._observations(end - 1).fetchone()
-        self.changed = bool(prior and prior[0] != key)
+        sources = (key, *self._sources)
+        marks = ",".join("?" for _ in sources)
+        self.changed = bool(prior and prior[0] not in sources)
         self.gap_ms = end - prior[1] if prior and not self.changed else 0
         boundary = self.db.execute(
-            "SELECT MAX(slot) FROM snapshots WHERE slot<? AND roster<>?", (end, key)
+            f"SELECT MAX(slot) FROM snapshots WHERE slot<? AND roster NOT IN ({marks})", (end, *sources)
         ).fetchone()[0]
         if boundary is not None:
             # The last roster recorded in a shared minute determines continuity.
             latest = self._observations(boundary).fetchone()[0]
-            start = max(start, boundary if latest == key else boundary + 1)
+            start = max(start, boundary if latest in sources else boundary + 1)
         self._window = key, start, end
         curves = {name: {} for name in amounts}
         self.risk, self.flows, self.account_flows = {}, {}, {}
         self.breaks, self.legacy_end = {}, 0
         expected = None
+        projected = {}
         rows = self.db.execute(
-            """SELECT slot, amounts, risk, flow, next_ms
+            f"""SELECT slot, amounts, risk, flow, next_ms, roster, wallets, MAX(snapshots.rowid)
                FROM snapshots LEFT JOIN snapshot_details USING (roster, slot)
-               WHERE roster=? AND slot BETWEEN ? AND ? ORDER BY slot""",
-            (key, start, end),
+               WHERE roster IN ({marks}) AND slot BETWEEN ? AND ? GROUP BY slot ORDER BY slot""",
+            (*sources, start, end),
         )
-        for slot, raw, metrics, net, following in rows:
+        for slot, raw, metrics, net, following, source, wallets, _ in rows:
             if expected is not None and expected < slot:
                 self.breaks[slot] = expected
             if following is None:
                 self.legacy_end = slot
             expected = following or slot + HOUR
             values = json.loads(raw)
-            if values.keys() != amounts.keys():
+            if source != key:
+                projected[slot] = source
+                net = None
+                # Combined exposures cannot be split while an excluded wallet was funded.
+                parts = json.loads(wallets or "{}")
+                for name in values.keys() - amounts.keys():
+                    if values[name] or not parts.get(name) or any(parts[name].values()):
+                        metrics = None
+                        break
+            elif values.keys() != amounts.keys():
                 raise RuntimeError("快照账户不一致")
             if metrics is not None:
                 self.risk[slot] = json.loads(metrics)
             if net is not None:
                 self.flows[slot] = net
-            for label, value in values.items():
-                curves[label][slot] = value
+            for label in curves:
+                curves[label][slot] = values[label]
         rows = self.db.execute(
-            """SELECT alias, slot, amount FROM account_flows
-               WHERE roster=? AND slot BETWEEN ? AND ? ORDER BY slot""",
-            (key, start, end),
+            f"""SELECT alias, slot, amount, roster FROM account_flows
+                WHERE roster IN ({marks}) AND slot BETWEEN ? AND ? ORDER BY slot""",
+            (*sources, start, end),
         )
-        for alias, slot, net in rows:
-            self.account_flows.setdefault(alias, {})[slot] = net
+        for alias, slot, net, source in rows:
+            if source == projected.get(slot, key) and alias in curves:
+                self.account_flows.setdefault(alias, {})[slot] = net
+        for slot in projected:
+            if all(slot in self.account_flows.get(name, {}) for name in curves):
+                self.flows[slot] = fsum(self.account_flows[name][slot] for name in curves)
         return curves

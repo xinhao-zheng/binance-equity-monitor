@@ -48,28 +48,39 @@ def risk_metrics(positions, equity):
     return out
 
 
-def unit_curve(values: Series, flows: Series):
-    """Price each transfer at the preceding observed NAV."""
+def unit_curve(values: Series, flows: Series, *, account_flows: dict[str, Series] | None = None):
+    """Price ongoing transfers at prior NAV and settle internal exits at proceeds."""
     times = sorted(values)
     first = next((t for t in times if values[t] > 0), None)
     if first is None:
         return {}, False
-    units = values[first]
-    nav, series = 1.0, {first: 1.0}
+    funding = flows.get(first, 0) if account_flows and first > times[0] else 0
+    units = funding if funding > 0 else values[first]
+    nav = values[first] / units
+    series = {first: nav}
     for t in times[1:]:
         if t not in flows:
             break
         if t <= first:
             continue
-        if nav == 0 and values[t] == flows[t] == 0:
+        if nav == 0 and (account_flows or values[t] == flows[t] == 0):
+            # New capital cannot reverse a total loss in the account's linked return.
             series[t] = 0.0
             continue
         if nav <= 0:
             break
-        # Full redemption leaves no units. Keep the last NAV for re-entry.
-        if values[t] == 0 and isclose(-flows[t], units * nav, rel_tol=1e-12):
-            units = 0
-            continue
+        if values[t] == 0:
+            proceeds = -flows[t]
+            if isclose(proceeds, units * nav, rel_tol=1e-12):
+                units = 0
+                continue
+            if units > 0 and proceeds > 0 and account_flows and any(
+                other.get(t) == proceeds for other in account_flows.values()
+            ):
+                nav = proceeds / units
+                series[t] = nav
+                units = 0
+                continue
         units += flows[t] / nav
         if units <= 0:
             break
@@ -173,7 +184,9 @@ class Report:
 
     def account_nav(self, alias: str) -> tuple[Series, bool]:
         """Internal transfers change account units even when the portfolio flow is zero."""
-        return unit_curve(self.accounts[alias], self.account_flows.get(alias, {}))
+        return unit_curve(
+            self.accounts[alias], self.account_flows.get(alias, {}), account_flows=self.account_flows
+        )
 
     @property
     def total(self) -> Series:
