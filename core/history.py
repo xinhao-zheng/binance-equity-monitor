@@ -10,6 +10,7 @@ from itertools import pairwise
 from math import fsum, isfinite
 
 from . import HOUR, MASTER
+from .flows import Flows
 
 
 def _roster(aliases, amounts):
@@ -65,6 +66,11 @@ class History:
                 roster TEXT, slot INTEGER, alias TEXT, amount REAL NOT NULL,
                 PRIMARY KEY (roster, slot, alias)
             );
+            CREATE TABLE IF NOT EXISTS flow_events (
+                roster TEXT, slot INTEGER, event TEXT, legs TEXT NOT NULL,
+                PRIMARY KEY (slot, roster, event)
+            );
+            CREATE INDEX IF NOT EXISTS events_by_id ON flow_events(event);
             CREATE TABLE IF NOT EXISTS membership (
                 slot INTEGER PRIMARY KEY, roster TEXT NOT NULL, members TEXT NOT NULL
             );
@@ -210,8 +216,36 @@ class History:
             spans.append(span)
         return spans[::-1]
 
+    def booked(self, event, exclude=None):
+        # A restart can replace the roster in the same slot. Only its final snapshot counts.
+        row = self.db.execute(
+            """SELECT 1 FROM flow_events e WHERE event=? AND slot IS NOT ?
+               AND roster=(SELECT roster FROM snapshots WHERE slot=e.slot
+                           ORDER BY rowid DESC LIMIT 1)""",
+            (event, exclude),
+        ).fetchone()
+        return row is not None
+
+    def _save_events(self, key, slot, events):
+        self.db.executemany(
+            "INSERT OR REPLACE INTO flow_events VALUES (?, ?, ?, ?)",
+            ((key, slot, event, json.dumps(legs)) for event, legs in events.items()),
+        )
+
+    def _internal(self, slot, names, events):
+        # Match both legs of each transfer before netting multiple transfers.
+        parts = defaultdict(list)
+        for legs in events:
+            if len(legs) != 2 or not legs.keys() <= names.keys():
+                continue
+            if fsum(map(float, legs.values())) == 0:
+                for alias, value in legs.items():
+                    parts[names[alias]].append(float(value))
+        self.internal[slot] = {name: fsum(values) for name, values in parts.items()}
+
     def repair(self, aliases, amounts, slot, transfers, *, recheck=False):
         key = _roster(aliases, amounts)
+        events = transfers.events if isinstance(transfers, Flows) else {}
         if recheck:
             prior = dict(
                 self.db.execute(
@@ -220,8 +254,23 @@ class History:
             )
             if prior.keys() != amounts.keys():
                 return False
+            if events:
+                # A partial replay must not erase another posting in the same interval.
+                saved = {
+                    event: json.loads(legs)
+                    for event, legs in self.db.execute(
+                        "SELECT event, legs FROM flow_events WHERE roster=? AND slot=?", (key, slot)
+                    )
+                }
+                # Older snapshots have only a net amount. Never replace it with a partial replay.
+                if not saved and any(v and transfers.get(k) != v for k, v in prior.items()):
+                    return False
+                events = saved | events
+                if events == saved:
+                    return False
+                transfers = Flows(events)
             transfers = prior | transfers
-            if transfers == prior:
+            if not events and transfers == prior:
                 return False
         if (
             not isinstance(transfers, dict)
@@ -240,6 +289,7 @@ class History:
             span, complete = next(self._intervals(key, len(amounts), slot), (None, False))
             if not span or span[0] != slot or (complete and not recheck):
                 return False
+            self._save_events(key, slot, events)
             self.db.execute(
                 "UPDATE snapshot_details SET flow=? WHERE roster=? AND slot=?", (net, key, slot)
             )
@@ -248,6 +298,8 @@ class History:
                 ((key, slot, alias, float(amount)) for alias, amount in transfers.items()),
             )
         if slot in self._selected and self._selected[slot][0] == key:
+            if events:
+                self._internal(slot, self._selected[slot][1], events.values())
             self.flows[slot] = net
             for alias, amount in transfers.items():
                 label = self._selected[slot][1][alias]
@@ -307,6 +359,8 @@ class History:
                         else None,
                     ),
                 )
+                if isinstance(account_flows, Flows):
+                    self._save_events(key, end, account_flows.events)
                 for alias, net in (account_flows or {}).items():
                     if net is None:
                         continue
@@ -331,6 +385,7 @@ class History:
         groups = _labels(epochs)
         curves = {name: {} for name in groups[starts[bisect_right(starts, end) - 1]].values()}
         self._selected, projected = {}, {}
+        self.internal = {}
         self.transitions = {}
         expected = previous = None
         rows = self.db.execute(
@@ -377,6 +432,14 @@ class History:
             roster, names = self._selected[slot]
             if source == roster and alias in names:
                 self.account_flows.setdefault(names[alias], {})[slot] = net
+        events = defaultdict(list)
+        for slot, source, legs in self.db.execute(
+            "SELECT slot, roster, legs FROM flow_events WHERE slot BETWEEN ? AND ?", (start, end)
+        ):
+            if self._selected[slot][0] == source:
+                events[slot].append(json.loads(legs))
+        for slot, postings in events.items():
+            self._internal(slot, self._selected[slot][1], postings)
         for slot, names in projected.items():
             if all(slot in self.account_flows.get(k, {}) for k in names.values()):
                 self.flows[slot] = fsum(self.account_flows[k][slot] for k in names.values())

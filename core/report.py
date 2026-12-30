@@ -48,7 +48,14 @@ def risk_metrics(positions, equity):
     return out
 
 
-def unit_curve(values: Series, flows: Series, *, account_flows=None, changes: Series | None = None):
+def unit_curve(
+    values: Series,
+    flows: Series,
+    *,
+    account_flows=None,
+    changes: Series | None = None,
+    payouts: Series | None = None,
+):
     """Price ongoing transfers at prior NAV and settle internal exits at proceeds."""
     times = sorted(values)
     first = next((t for t in times if values[t] > 0), None)
@@ -85,7 +92,11 @@ def unit_curve(values: Series, flows: Series, *, account_flows=None, changes: Se
                 units > 0
                 and proceeds > 0
                 and account_flows
-                and any(other.get(t) == proceeds for other in account_flows.values())
+                and (
+                    isclose(payouts[t], proceeds, rel_tol=1e-12)
+                    if payouts is not None and t in payouts
+                    else any(other.get(t) == proceeds for other in account_flows.values())
+                )
             ):
                 nav = proceeds / units
                 series[t] = nav
@@ -140,6 +151,7 @@ class Report:
     breaks: dict[int, int] | None = None
     pending: int = 0
     transitions: dict[int, int] = field(default_factory=dict)
+    internal: dict[int, dict[str, float]] = field(default_factory=dict)
     changes: Series = field(init=False, default_factory=dict)
 
     def __post_init__(self):
@@ -159,13 +171,13 @@ class Report:
             closing = fsum(new[k] for k in kept)
             joining = new.keys() - kept
             # Only the continuing accounts earn this return. Add capital at closing NAV.
-            redemption = (
-                closing == 0
-                and cash < 0
-                and (
-                    isclose(-cash, opening, rel_tol=1e-12)
-                    or any(self.account_flows.get(k, {}).get(t) == -cash for k in joining)
-                )
+            transferred = (
+                isclose(fsum(self.internal[t].get(k, 0) for k in joining), -cash, rel_tol=1e-12)
+                if t in self.internal
+                else any(self.account_flows.get(k, {}).get(t) == -cash for k in joining)
+            )
+            redemption = closing == 0 and cash < 0 and (
+                isclose(-cash, opening, rel_tol=1e-12) or transferred
             )
             if opening > 0 and (redemption or opening + cash <= 0):
                 self.changes[t] = (closing - cash) / opening
@@ -243,7 +255,10 @@ class Report:
         flows = self.account_flows.get(alias, {})
         # Relink a returning account without counting its time outside the portfolio.
         reentry = {t: 1.0 for t, p in self.transitions.items() if p not in values and t in values}
-        return unit_curve(values, flows, account_flows=self.account_flows, changes=reentry)
+        payouts = {t: -net.get(alias, 0) for t, net in self.internal.items() if values.get(t) == 0}
+        return unit_curve(
+            values, flows, account_flows=self.account_flows, changes=reentry, payouts=payouts
+        )
 
     @property
     def total(self) -> Series:

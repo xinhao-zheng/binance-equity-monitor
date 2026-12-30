@@ -4,6 +4,7 @@ import re
 from bisect import bisect_left
 from datetime import datetime, timezone
 from decimal import Decimal
+from hashlib import sha256
 from itertools import product
 from math import isfinite
 
@@ -19,6 +20,20 @@ SUB_DEPOSIT = "/sapi/v1/capital/deposit/subHisrec"
 WITHDRAW = "/sapi/v1/capital/withdraw/history"
 INCLUDED = {"SPOT", "MARGIN", "USDT_FUTURE", "COIN_FUTURE"}
 EXCLUDED = {"ISOLATED_MARGIN", "FUNDING", "EARN"}
+
+
+class Flows(dict):
+    """Net amounts by account, backed by the individual postings for this interval."""
+
+    def __init__(self, events, names=()):
+        self.events = events
+        totals = dict.fromkeys(names, Decimal(0))
+        for legs in events.values():
+            for name, value in legs.items():
+                totals[name] = totals.get(name, 0) + Decimal(value)
+        super().__init__((name, float(value)) for name, value in totals.items())
+        if not all(map(isfinite, self.values())):
+            raise RuntimeError("资金流超出有效范围")
 
 
 def _history(client, path, value, field, start, end):
@@ -131,7 +146,7 @@ def _events(client, emails, start, end):
                         raise RuntimeError("同一划转编号的明细不一致")
                     continue
                 seen[key] = event
-                yield event
+                yield key, event
 
 
 def _funding(client, start, end):
@@ -140,7 +155,7 @@ def _funding(client, start, end):
         right = min(end, left + WEEK - 1)
         for wallet, sign in product(("MAIN", "MARGIN", "UMFUTURE", "CMFUTURE"), (1, -1)):
             kind = f"FUNDING_{wallet}" if sign > 0 else f"{wallet}_FUNDING"
-            for _, row in _history(client, FUNDING, kind, "type", left, right):
+            for key, row in _history(client, FUNDING, kind, "type", left, right):
                 if row["status"] == "FAILED":
                     continue
                 time, asset, amount = row["timestamp"], row["asset"], parse_amount(row["amount"])
@@ -150,17 +165,17 @@ def _funding(client, start, end):
                     raise RuntimeError("资金钱包划转时间超出查询区间")
                 if not re.fullmatch("[A-Z0-9]+", asset) or amount <= 0:
                     raise RuntimeError("资金钱包划转币种或数量无效")
-                yield time, sign * amount * _rate(client, asset, time)
+                yield key, time, sign * amount * _rate(client, asset, time)
 
 
-def _capital(client, path, start, end, email=None):
+def _capital(client, path, start, end, email, booked):
     # Leave one day for the settlement lookback within Binance's 90-day query window.
     span = 88 * DAY
     for left in range(start, end, span):
-        yield from _settled(client, path, left, min(left + span, end), email)
+        yield from _settled(client, path, left, min(left + span, end), email, booked)
 
 
-def _settled(client, path, start, end, email):
+def _settled(client, path, start, end, email, booked):
     # Binance filters by submission time. Assign settled funds to (start, end] only once.
     limit = 200 if email else 1000
     params = {"startTime": max(0, start - DAY), "endTime": end, "limit": limit}
@@ -190,23 +205,28 @@ def _settled(client, path, start, end, email):
                     continue
                 time = int(row.get("completeTime") or row["insertTime"])
             if start < time <= end:
+                # A later completion time cannot move an already credited deposit.
+                event = sha256(f"{path}|{email}|{key}".encode()).hexdigest()
+                if booked and booked(event):
+                    continue
                 amount = parse_amount(row["amount"])
                 if amount <= 0:
                     raise RuntimeError("充提金额无效")
                 value = amount * _rate(client, row["coin"], time)
-                yield time, -value if path == WITHDRAW else value
+                yield event, time, -value if path == WITHDRAW else value
         if len(rows) < limit:
             return
 
 
-def _postings(sample, roster, start, end):
+def _postings(sample, roster, start, end, booked):
     # Only the master is absent from the full sub-account list.
     aliases = {email: name for name, email in roster.items() if email}
     master = None
     emails = sample.status if MASTER in roster else aliases
-    for time, src, dst, asset, amount, wallets in _events(sample, emails, start, end):
+    for key, (time, src, dst, asset, amount, wallets) in _events(sample, emails, start, end):
         if src == dst and (wallets[0] in INCLUDED) == (wallets[1] in INCLUDED):
             continue
+        legs = {}
         for email, wallet, qty in zip((src, dst), wallets, (-amount, amount)):
             if MASTER in roster and email not in sample.status:
                 if master and master != email:
@@ -215,21 +235,20 @@ def _postings(sample, roster, start, end):
                 aliases[email] = MASTER
             if email in aliases:
                 value = qty * _rate(sample, asset, time) if wallet in INCLUDED else Decimal(0)
-                yield time, aliases[email], value
+                legs[aliases[email]] = legs.get(aliases[email], 0) + value
+        if legs:
+            yield f"T:{key}", time, legs
     if MASTER in roster:
-        for time, value in _funding(sample, start, end):
-            yield time, MASTER, value
-        for path in (DEPOSIT, WITHDRAW):
-            for time, value in _capital(sample, path, start, end):
-                yield time, MASTER, value
+        for key, time, value in _funding(sample, start, end):
+            yield f"F:{key}", time, {MASTER: value}
     for name, email in roster.items():
-        if name == MASTER:
-            continue
-        for time, value in _capital(sample, SUB_DEPOSIT, start, end, email):
-            yield time, name, value
+        paths = (DEPOSIT, WITHDRAW) if name == MASTER else (SUB_DEPOSIT,)
+        for path in paths:
+            for key, time, value in _capital(sample, path, start, end, email, booked):
+                yield key, time, {name: value}
 
 
-def flow_history(client, accounts, start, ends, *, recheck=True):
+def flow_history(client, accounts, start, ends, *, recheck=True, booked=None):
     """Assign each posting to the first observation at or after settlement."""
     try:
         sample = client if isinstance(client, Sample) else Sample(client)
@@ -237,24 +256,18 @@ def flow_history(client, accounts, start, ends, *, recheck=True):
         if any(email and email not in sample.status for email in roster.values()):
             raise RuntimeError("划转账户不完整")
         # On replay only explicit postings may change a previously recorded balance.
-        base = {} if recheck else dict.fromkeys(roster, Decimal(0))
-        totals = {end: base.copy() for end in ends}
-        for time, name, value in _postings(sample, roster, start, ends[-1]):
-            net = totals[ends[bisect_left(ends, time)]]
-            net[name] = net.get(name, 0) + value
-        result = {}
-        for stop, amounts in totals.items():
-            net = {alias: float(value) for alias, value in amounts.items()}
-            if not all(map(isfinite, net.values())):
-                raise RuntimeError("资金流超出有效范围")
-            result[stop] = net
-        return result
+        batches = {end: {} for end in ends}
+        for key, time, legs in _postings(sample, roster, start, ends[-1], booked):
+            stop = ends[bisect_left(ends, time)]
+            batches[stop][key] = {name: str(value) for name, value in legs.items()}
+        return {stop: Flows(events, () if recheck else roster) for stop, events in batches.items()}
     except (*DATA_ERRORS, IndexError, OSError):
         raise RuntimeError("无法核实资金流或折算价格") from None
 
 
-def fetch_flows(client, accounts, start_ms, end_ms, *, recheck=False):
+def fetch_flows(client, accounts, start_ms, end_ms, *, recheck=False, booked=None):
     """Net inflow over (start, end]. Internal transfers cancel at portfolio level."""
     if type(start_ms) is not int or type(end_ms) is not int or not 0 <= start_ms < end_ms:
         raise RuntimeError("划转查询区间无效")
-    return flow_history(client, accounts, start_ms, [end_ms], recheck=recheck)[end_ms]
+    totals = flow_history(client, accounts, start_ms, [end_ms], recheck=recheck, booked=booked)
+    return totals[end_ms]

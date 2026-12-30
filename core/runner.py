@@ -47,9 +47,12 @@ def _recheck(sample, history, accounts, balances, end, full, *, stop=None, overl
         ends = [stop for _, _, stop in spans]
         try:
             if len(spans) == 1:
-                totals = {ends[0]: fetch_flows(sample, accounts, start, ends[0], recheck=recheck)}
+                net = fetch_flows(
+                    sample, accounts, start, ends[0], recheck=recheck, booked=history.booked
+                )
+                totals = {ends[0]: net}
             else:
-                totals = flow_history(sample, accounts, start, ends)
+                totals = flow_history(sample, accounts, start, ends, booked=history.booked)
             for slot, _, stop in spans:
                 net = totals[stop]
                 if net and history.repair(accounts, balances, slot, net, recheck=recheck):
@@ -67,7 +70,9 @@ def _transfers(sample, history, accounts, balances, end, observed, probe):
     if previous is None:
         return None
     try:
-        transfers = fetch_flows(sample, accounts, previous, observed)
+        transfers = fetch_flows(
+            sample, accounts, previous, observed, booked=lambda key: history.booked(key, end)
+        )
         if transfers.keys() != balances.keys():
             raise RuntimeError("划转账户不完整")
         return transfers
@@ -235,6 +240,7 @@ def collect(client, settings, slot, history, *, probe=False, full=True):
         flows=history.flows,
         leverage_limit=settings.leverage_limit,
         account_flows=history.account_flows,
+        internal=history.internal,
         changed=history.changed,
         transitions=history.transitions,
         gap_ms=history.gap_ms,
