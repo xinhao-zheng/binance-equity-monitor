@@ -128,8 +128,8 @@ Only the latest batch can resume, within one hour of its scheduled time. For `un
 **Review** · After adjusting for known transfers, the monitor rechecks any change of 30% or more in account or portfolio equity. It stores unverified readings and plots only confirmed values.
 **复核** · 扣除已知划转后，组合或子账户权益涨跌达 30% 时复核。确认的涨跌照实记录，待核读数留存，不计入曲线。
 
-**History** · Keep `config.toml` and `data/equity.sqlite3`. A narrower portfolio reuses matching account histories. Exposure is omitted when excluded wallets held funds or their balances are unknown.
-**历史** · 升级时保留 `config.toml` 和 `data/equity.sqlite3`。缩小范围时沿用身份匹配的账户历史。被排除的钱包有余额或余额未知时，原合并持仓留空。
+**History** · Keep `config.toml` and `data/equity.sqlite3` on upgrade. After a restart, additions enter at their first confirmed equity and exits leave at their last. Earlier returns stand. Positions are stored by account. Unrecoverable exposures stay blank.
+**历史** · 升级保留 `config.toml` 和 `data/equity.sqlite3`。修改名单并重启后，按加入时首笔、退出前末笔确认权益调整份额，保留以往收益。持仓按账户保存，无法还原的历史敞口留空。
 
 | Status · 状态 | Meaning · 含义 |
 |---|---|

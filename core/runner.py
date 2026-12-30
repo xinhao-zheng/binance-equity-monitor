@@ -4,6 +4,7 @@ import logging
 import time
 from contextlib import closing
 from datetime import datetime, timedelta
+from hashlib import sha256
 from math import fsum, isclose
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -22,10 +23,23 @@ log = logging.getLogger(__name__)
 
 
 def _reconcile(sample, history, accounts, balances, end, full):
-    recent = history.overlap(accounts, balances, end)
+    _recheck(sample, history, accounts, balances, end, full)
+    for stop, members, recent in history.past_groups(end, full):
+        old = Sample(sample, tuple(members))
+        try:
+            emails = {sha256(email.encode()).hexdigest(): email for email in sample.status}
+            previous = {k: emails[v] for k, v in members.items() if k != v}
+            _recheck(old, history, previous, members, end, full, stop=stop, overlap=recent)
+        except (KeyError, RuntimeError):
+            log.warning("former account unavailable  before=%d", stop)
+
+
+def _recheck(sample, history, accounts, balances, end, full, *, stop=None, overlap=True):
+    stop = stop or end
+    recent = history.overlap(accounts, balances, stop) if overlap else []
     batches = [(recent, True)] if recent else []
     # Rotate older gaps so one failed lookup cannot block the rest.
-    missing = history.gaps(accounts, balances, end - 1) if full else []
+    missing = history.gaps(accounts, balances, stop - 1) if full else []
     if missing:
         batches.append(([missing[(end // HOUR) % len(missing)]], False))
     for spans, recheck in batches:
@@ -179,7 +193,7 @@ def collect(client, settings, slot, history, *, probe=False, full=True):
         accounts = {k: v for k, v in accounts.items() if k in portfolio}
     sample, balances, observed, transfers = _capture(client, accounts, end, history, probe, portfolio)
 
-    risk = {}
+    risk, positions = {}, None
     try:
         positions = fetch_exposure(sample, accounts)
         if not probe and int(time.time() * 1000) >= end + MINUTE:
@@ -196,6 +210,7 @@ def collect(client, settings, slot, history, *, probe=False, full=True):
         0 if full else end - HOUR,
         end,
         risk=risk or None,
+        positions=positions if risk else None,
         flow=fsum(transfers.values()) if transfers is not None else None,
         observed_ms=observed,
         account_flows=transfers,
@@ -205,8 +220,8 @@ def collect(client, settings, slot, history, *, probe=False, full=True):
     if not probe and history.gap_ms:
         _reconcile(sample, history, accounts, balances, end, full)
     if history.changed:
-        log.warning("account group changed  new baseline  accounts=%d", len(balances))
-    first = min(next(iter(curves.values())))
+        log.info("account group changed  accounts=%d", len(balances))
+    first = min(min(series) for series in curves.values())
     quotes, warnings = _quotes(client, history, settings.markets, first, end, full)
     return Report(
         end,
@@ -221,6 +236,7 @@ def collect(client, settings, slot, history, *, probe=False, full=True):
         leverage_limit=settings.leverage_limit,
         account_flows=history.account_flows,
         changed=history.changed,
+        transitions=history.transitions,
         gap_ms=history.gap_ms,
         bar_ms=FIVE_MINUTES,
         legacy_end=history.legacy_end // HOUR * HOUR,
@@ -267,7 +283,7 @@ def execute(client, settings, slot, webhook="", directory=DATA):
         log.info(
             "snapshot %s  accounts=%d  bars_incomplete=%d",
             slot.isoformat(),
-            len(report.accounts),
+            sum(end in series for series in report.accounts.values()),
             len(report.warnings),
         )
         if not full:

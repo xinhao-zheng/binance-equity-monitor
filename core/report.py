@@ -48,39 +48,55 @@ def risk_metrics(positions, equity):
     return out
 
 
-def unit_curve(values: Series, flows: Series, *, account_flows: dict[str, Series] | None = None):
+def unit_curve(values: Series, flows: Series, *, account_flows=None, changes: Series | None = None):
     """Price ongoing transfers at prior NAV and settle internal exits at proceeds."""
     times = sorted(values)
     first = next((t for t in times if values[t] > 0), None)
     if first is None:
         return {}, False
-    funding = flows.get(first, 0) if account_flows and first > times[0] else 0
+    adjustments = changes or {}
+    initial = account_flows and first > times[0] and first not in adjustments
+    funding = flows.get(first, 0) if initial else 0
     units = funding if funding > 0 else values[first]
     nav = values[first] / units
     series = {first: nav}
     for t in times[1:]:
-        if t not in flows:
+        if t not in flows and t not in adjustments:
             break
         if t <= first:
             continue
-        if nav == 0 and (account_flows or values[t] == flows[t] == 0):
+        if nav == 0 and (account_flows or changes is not None or values[t] == flows[t] == 0):
             # New capital cannot reverse a total loss in the account's linked return.
             series[t] = 0.0
             continue
         if nav <= 0:
             break
+        if t in adjustments:
+            nav *= adjustments[t]
+            series[t] = nav
+            units = values[t] / nav if nav > 0 else 0
+            continue
         if values[t] == 0:
             proceeds = -flows[t]
             if isclose(proceeds, units * nav, rel_tol=1e-12):
                 units = 0
                 continue
-            if units > 0 and proceeds > 0 and account_flows and any(
-                other.get(t) == proceeds for other in account_flows.values()
+            if (
+                units > 0
+                and proceeds > 0
+                and account_flows
+                and any(other.get(t) == proceeds for other in account_flows.values())
             ):
                 nav = proceeds / units
                 series[t] = nav
                 units = 0
                 continue
+        # A withdrawal funded by same-period gains must settle after those gains.
+        if units > 0 and -flows[t] >= units * nav:
+            nav = (values[t] - flows[t]) / units
+            series[t] = nav
+            units = values[t] / nav if nav > 0 else 0
+            continue
         units += flows[t] / nav
         if units <= 0:
             break
@@ -123,6 +139,41 @@ class Report:
     legacy_end: int = 0
     breaks: dict[int, int] | None = None
     pending: int = 0
+    transitions: dict[int, int] = field(default_factory=dict)
+    changes: Series = field(init=False, default_factory=dict)
+
+    def __post_init__(self):
+        # Retire at the last in-scope balance. Admit at the first in-scope balance.
+        if not self.transitions:
+            return
+        self.flows = self.flows.copy()
+        for t, prior in self.transitions.items():
+            old = {k: s[prior] for k, s in self.accounts.items() if prior in s}
+            new = {k: s[t] for k, s in self.accounts.items() if t in s}
+            kept = old.keys() & new.keys()
+            if any(t not in self.account_flows.get(k, {}) for k in kept):
+                self.flows.pop(t, None)
+                continue
+            cash = fsum(self.account_flows[k][t] for k in kept)
+            opening = fsum(old[k] for k in kept)
+            closing = fsum(new[k] for k in kept)
+            joining = new.keys() - kept
+            # Only the continuing accounts earn this return. Add capital at closing NAV.
+            redemption = (
+                closing == 0
+                and cash < 0
+                and (
+                    isclose(-cash, opening, rel_tol=1e-12)
+                    or any(self.account_flows.get(k, {}).get(t) == -cash for k in joining)
+                )
+            )
+            if opening > 0 and (redemption or opening + cash <= 0):
+                self.changes[t] = (closing - cash) / opening
+            else:
+                self.changes[t] = closing / (opening + cash) if opening + cash > 0 else 1.0
+            joined = fsum(new[k] for k in joining)
+            retired = fsum(old[k] for k in old.keys() - kept)
+            self.flows[t] = fsum((cash, joined, -retired))
 
     @property
     def name(self):
@@ -130,7 +181,7 @@ class Report:
 
     @property
     def start(self):
-        return min(next(iter(self.accounts.values())))
+        return min(min(series) for series in self.accounts.values())
 
     @property
     def close(self):
@@ -150,24 +201,28 @@ class Report:
     @property
     def flow_boundary(self):
         # A missing transfer can turn a deposit into apparent profit.
-        times = next(iter(self.accounts.values())).keys()
-        missing = times - self.flows.keys()
-        for alias in self.accounts:
-            missing.update(times - self.account_flows.get(alias, {}).keys())
+        missing = set().union(*self.accounts.values()) - self.flows.keys()
+        for name, values in self.accounts.items():
+            for t in values.keys() - self.account_flows.get(name, {}).keys():
+                if t not in self.transitions or self.transitions[t] in values:
+                    missing.add(t)
         return max(missing, default=self.start)
 
     def window(self, days):
         start = max(self.start, self.end - days * DAY) if days else self.start
         cutoff = max(start, self.flow_boundary)
         accounts = {
-            k: {t: v for t, v in s.items() if cutoff <= t <= self.end} for k, s in self.accounts.items()
+            k: series
+            for k, s in self.accounts.items()
+            if (series := {t: v for t, v in s.items() if cutoff <= t <= self.end})
         }
-        first = min(next(iter(accounts.values())))
+        first = min(min(s) for s in accounts.values())
         view = replace(
             self,
             days=days,
             partial=self.partial or cutoff > start,
             accounts=accounts,
+            transitions={t: p for t, p in self.transitions.items() if p >= first},
             risk={t: row for t, row in self.risk.items() if first <= t <= self.end},
             flows={t: v for t, v in self.flows.items() if first < t <= self.end},
             account_flows={
@@ -184,15 +239,20 @@ class Report:
 
     def account_nav(self, alias: str) -> tuple[Series, bool]:
         """Internal transfers change account units even when the portfolio flow is zero."""
-        return unit_curve(
-            self.accounts[alias], self.account_flows.get(alias, {}), account_flows=self.account_flows
-        )
+        values = self.accounts[alias]
+        flows = self.account_flows.get(alias, {})
+        # Relink a returning account without counting its time outside the portfolio.
+        reentry = {t: 1.0 for t, p in self.transitions.items() if p not in values and t in values}
+        return unit_curve(values, flows, account_flows=self.account_flows, changes=reentry)
 
     @property
     def total(self) -> Series:
         series = self.accounts.values()
-        stamps = set.intersection(*(set(s) for s in series))
-        return {t: fsum(s[t] for s in series) for t in sorted(stamps)}
+        if not self.transitions:
+            stamps = set.intersection(*(set(s) for s in series))
+            return {t: fsum(s[t] for s in series) for t in sorted(stamps)}
+        times = sorted(set().union(*series))
+        return {t: fsum(s[t] for s in series if t in s) for t in times}
 
     def summary(self):
         total = self.total
@@ -212,13 +272,15 @@ class Report:
             )
         else:
             rows.append("本期敞口留空。")
-        details = [f"{key}  {s[self.end]:,.2f} USDT" for key, s in self.accounts.items()]
+        details = [
+            f"{key}  {s[self.end]:,.2f} USDT" for key, s in self.accounts.items() if self.end in s
+        ]
         if len("\n".join(details).encode()) <= 1200:
             rows.extend(details)
         else:
             rows.append(f"{len(details)} 个账户，明细见图。")
         if self.changed:
-            rows.append("账户组已变更，组合净值从本期起算。")
+            rows.append("账户组已变更，按在组期间核算。")
         elif len(total) == 1:
             rows.append("首笔采样。")
         elif self.gap_ms and (

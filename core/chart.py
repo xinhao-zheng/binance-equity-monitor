@@ -290,7 +290,7 @@ def _positions(axes, x, times, r):
 def draw_equity(r: Report):
     total = r.total
     times, x = _timeline(total, r.minutes, r.breaks)
-    nav, adjusted = unit_curve(total, r.flows)
+    nav, adjusted = unit_curve(total, r.flows, changes=r.changes)
     net = (_values(times, nav) - 1) * 100
     dd = _values(times, drawdown(nav))
     equity = _values(times, total)
